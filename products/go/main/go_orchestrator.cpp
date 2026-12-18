@@ -1182,13 +1182,13 @@ void Orchestrator::on_sensor_data(const MeasuresAGo &data, MeasurementOrigin ori
   _svc.local_api.publish_measurement_snapshot(_corrected_measures);
   AG_LOGI(TAG,
           "Measurement corrections: temp %.2f -> %.2f, humidity %.2f -> %.2f, "
-          "pm25 %.1f -> %.1f",
+          "pm25 %.1f -> %.1f SPS30_valid=%d",
           static_cast<double>(_raw_measures.temp_hum_a.temperature),
           static_cast<double>(_corrected_measures.temp_hum_a.temperature),
           static_cast<double>(_raw_measures.temp_hum_a.humidity),
           static_cast<double>(_corrected_measures.temp_hum_a.humidity),
           static_cast<double>(_raw_measures.pm_a.pm_25),
-          static_cast<double>(_corrected_measures.pm_a.pm_25));
+          static_cast<double>(_corrected_measures.pm_a.pm_25), _raw_measures.pm_a.is_pm_25_valid());
 
   _first_measurement_done = true;
 
@@ -1572,16 +1572,17 @@ void Orchestrator::on_input(const InputEventData &input) {
     _svc.ui_manager.show_snackbar("Calibrating CO2...");
     break;
   case UIAction::StartDischargeToLimit:
-    if (_svc.power_service.start_discharge_to_limit()) {
+    if (!_provisioning_sensitive_services_paused && !_ota_committed &&
+        _svc.power_service.start_discharge_to_limit()) {
       _last_bms_poll_ms = static_cast<uint32_t>(RTOS::get_time_ms());
-      _svc.ui_manager.show_snackbar("Discharging to 60%");
+      _svc.ui_manager.show_snackbar("VINDPM test on");
     } else {
-      _svc.ui_manager.show_snackbar("Cannot discharge");
+      _svc.ui_manager.show_snackbar("Test unavailable");
     }
     break;
   case UIAction::StopDischargeToLimit:
     _svc.ui_manager.show_snackbar(
-        _svc.power_service.stop_discharge_to_limit() ? "Discharge off" : "Stopping discharge");
+        _svc.power_service.stop_discharge_to_limit() ? "Test off" : "Restoring VINDPM");
     break;
   case UIAction::SaveTag:
     save_tag(result.tag_index, result.tag_label);
@@ -1809,6 +1810,9 @@ bool Orchestrator::start_tracking(uint16_t duration_minutes) {
     return false; // caller treats as "already tracking"
   }
 
+  if (!_svc.power_service.stop_discharge_to_limit()) {
+    return false;
+  }
   AG_LOGI(TAG, "start_tracking");
   const bool starting_gps = !is_gps_active() && _settings.gps_mode != GpsMode::AlwaysOff;
   const bool gps_stopped = starting_gps && !_provisioning_sensitive_services_paused;
@@ -1887,6 +1891,7 @@ void Orchestrator::stop_tracking(TrackingStopReason reason) {
     return;
   }
 
+  (void)_svc.power_service.stop_discharge_to_limit();
   AG_LOGI(TAG, "stop_tracking");
   _svc.ble_service.set_tracking_stop_reason(reason);
   const bool was_gps_active = is_gps_active();
@@ -3457,6 +3462,7 @@ void Orchestrator::pause_provisioning_sensitive_services() {
   if (_provisioning_sensitive_services_paused) {
     return;
   }
+  (void)_svc.power_service.stop_discharge_to_limit();
   AG_LOGI(TAG, "pausing network-sensitive services");
   clear_refresh();
   _sensors.pause();

@@ -335,19 +335,19 @@ TEST_CASE("UIManager: discharge is a confirmed action without changing the saved
   check_rows(ui, {"Exit", "Back", "Off", "50-60%"});
   open_row(ui, "50-60%");
   open_row(ui, "Charge limit 50-60%");
-  CHECK(open_row(ui, "Discharge to 60%").action == UIAction::None);
+  CHECK(open_row(ui, "VINDPM 6V 5min").action == UIAction::None);
   CHECK(ui.current_screen() == Screen::Confirm);
   CHECK(open_row(ui, "No").action == UIAction::None);
   CHECK(ui.current_screen() == Screen::Operations);
   open_row(ui, "Charge limit 50-60%");
-  open_row(ui, "Discharge to 60%");
+  open_row(ui, "VINDPM 6V 5min");
   CHECK(open_row(ui, "Yes").action == UIAction::StartDischargeToLimit);
   ui.apply_to_settings(settings);
   CHECK(settings.charge_limit_enabled);
 
   go_to_group(ui, "Operations");
   open_row(ui, "Charge limit 50-60%");
-  CHECK(open_row(ui, "Cancel discharge").action == UIAction::StopDischargeToLimit);
+  CHECK(open_row(ui, "Cancel VINDPM").action == UIAction::StopDischargeToLimit);
   ui.apply_to_settings(settings);
   CHECK(settings.charge_limit_enabled);
 }

@@ -109,9 +109,10 @@ public:
   /// @return true on success.
   virtual bool set_charge_enable(bool enabled) = 0;
 
-  /// Start/refresh or clear a hardware-timed battery discharge sink.
-  /// Unsupported devices must not change any charger state.
-  virtual bool set_battery_discharge_lease(bool /*enabled*/) { return false; }
+  /// Bench only. Read fails unless CHG, HIZ and forced discharge are all off.
+  virtual bool read_idle_vindpm_mv(uint16_t &) { return false; }
+  /// Write with readback. Restoration must work even if control bits changed.
+  virtual bool set_vindpm_mv(uint16_t) { return false; }
 
   /// Set the fast-charge current limit (CC mode), mA.  Driver clamps to
   /// chip-supported range and granularity.

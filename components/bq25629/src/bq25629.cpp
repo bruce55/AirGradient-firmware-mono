@@ -208,6 +208,10 @@ esp_err_t BQ25629::init(const BQ25629_Config &config) {
     return ret;
   }
 
+  // Recover the board default early even after an MCU-only reset.
+  ret = set_vindpm_mv(config.input_voltage_limit_mv);
+  if (ret != ESP_OK) return ret;
+
   ret = configure_jeita_profile();
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "Failed to configure battery temperature profile");
@@ -236,17 +240,6 @@ esp_err_t BQ25629::init(const BQ25629_Config &config) {
   ret = set_input_current_limit(config.input_current_limit_ma);
   if (ret != ESP_OK) {
     ESP_LOGE(TAG, "Failed to set input current limit");
-    return ret;
-  }
-
-  // Configure input voltage limit per datasheet: VINDPM_mV = code * 40
-  // code = VINDPM_mV / 40
-  uint16_t vindpm_value = config.input_voltage_limit_mv / 40;
-  vindpm_value = vindpm_value > 0x1A4 ? 0x1A4 : vindpm_value;
-  vindpm_value = vindpm_value < 0x5F ? 0x5F : vindpm_value;
-  ret = write_register_16(BQ25629_REG::INPUT_VOLTAGE_LIMIT, vindpm_value << 5);
-  if (ret != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to set input voltage limit");
     return ret;
   }
 
@@ -371,13 +364,35 @@ esp_err_t BQ25629::enable_charging(bool enable) {
                          enable ? BIT_MASK::EN_CHG : 0);
 }
 
-esp_err_t BQ25629::set_battery_discharge_lease(bool enable) {
-  // A single write couples the sink to its hardware timeout, including if
-  // the I2C acknowledgement is lost. Leave HIZ, PMID and auto-OVP intact.
-  constexpr uint8_t mask =
-      BIT_MASK::FORCE_IBATDIS | BIT_MASK::EN_CHG | BIT_MASK::WATCHDOG_MASK | BIT_MASK::WD_RST;
-  constexpr uint8_t active = BIT_MASK::FORCE_IBATDIS | BIT_MASK::WATCHDOG_50S | BIT_MASK::WD_RST;
-  return modify_register(BQ25629_REG::CHARGER_CONTROL_0, mask, enable ? active : 0);
+// REG08[13:5] has no documented watchdog reset. Always verify a write.
+static constexpr uint16_t VINDPM_MASK = 0x3FE0;
+static constexpr uint16_t VINDPM_STEP_MV = 40;
+
+esp_err_t BQ25629::read_idle_vindpm_mv(uint16_t &mv) {
+  uint8_t control;
+  esp_err_t err = read_register(BQ25629_REG::CHARGER_CONTROL_0, control);
+  if (err != ESP_OK) return err;
+  if (control & (BIT_MASK::EN_CHG | BIT_MASK::EN_HIZ | BIT_MASK::FORCE_IBATDIS))
+    return ESP_ERR_INVALID_STATE;
+  uint16_t raw;
+  err = read_register_16(BQ25629_REG::INPUT_VOLTAGE_LIMIT, raw);
+  if (err == ESP_OK) mv = ((raw & VINDPM_MASK) >> 5) * VINDPM_STEP_MV;
+  return err;
+}
+
+esp_err_t BQ25629::set_vindpm_mv(uint16_t mv) {
+  if (mv < 3800 || mv > 16800 || mv % VINDPM_STEP_MV) return ESP_ERR_INVALID_ARG;
+  uint16_t raw;
+  esp_err_t err = read_register_16(BQ25629_REG::INPUT_VOLTAGE_LIMIT, raw);
+  if (err != ESP_OK) return err;
+  const uint16_t bits = (mv / VINDPM_STEP_MV) << 5;
+  err = write_register_16(BQ25629_REG::INPUT_VOLTAGE_LIMIT, (raw & ~VINDPM_MASK) | bits);
+  if (err != ESP_OK) return err;
+  err = read_register_16(BQ25629_REG::INPUT_VOLTAGE_LIMIT, raw);
+  if (err != ESP_OK) return err;
+  if ((raw & VINDPM_MASK) != bits) return ESP_ERR_INVALID_RESPONSE;
+  ESP_LOGI(TAG, "VINDPM verified %u mV", mv);
+  return ESP_OK;
 }
 
 esp_err_t BQ25629::enable_otg(bool enable) {
@@ -519,11 +534,12 @@ esp_err_t BQ25629::read_adc(BQ25629_ADC_Data &data) {
   // ADC_EN may be disabled after watchdog timeout or one-shot completion
   uint8_t adc_ctrl = 0;
   ret = read_register(BQ25629_REG::ADC_CONTROL, adc_ctrl);
-  if (ret == ESP_OK && !(adc_ctrl & BIT_MASK::ADC_EN)) {
+  if (ret != ESP_OK) return ret;
+  if (!(adc_ctrl & BIT_MASK::ADC_EN)) {
     // ADC is disabled, re-enable in continuous mode
     ret = enable_adc(true, true);
     if (ret != ESP_OK) {
-      ESP_LOGW(TAG, "Failed to re-enable ADC: %s", esp_err_to_name(ret));
+      return ret;
     } else {
       // Wait for first conversion to complete (~30ms for 12-bit)
       vTaskDelay(pdMS_TO_TICKS(50));
@@ -533,67 +549,59 @@ esp_err_t BQ25629::read_adc(BQ25629_ADC_Data &data) {
   // Read IBUS (2mA per LSB, 2's complement)
   // Bits [15:1] contain the data, bit [0] is reserved
   ret = read_register_16(BQ25629_REG::IBUS_ADC, raw_value);
-  if (ret == ESP_OK) {
-    int16_t signed_value = static_cast<int16_t>(raw_value) >> 1; // Arithmetic shift preserves sign
-    data.ibus_ma = signed_value * 2;
-  }
+  if (ret != ESP_OK) return ret;
+  int16_t signed_value = static_cast<int16_t>(raw_value) >> 1; // Arithmetic shift preserves sign
+  data.ibus_ma = signed_value * 2;
 
   // Read IBAT (4mA per LSB, 2's complement)
   // Bits [15:2] contain the data, bits [1:0] are reserved
   ret = read_register_16(BQ25629_REG::IBAT_ADC, raw_value);
-  if (ret == ESP_OK) {
-    if (raw_value == 0x8000) {
-      data.ibat_ma = 0; // Polarity changed during measurement
-    } else {
-      int16_t signed_value =
-          static_cast<int16_t>(raw_value) >> 2; // Arithmetic shift preserves sign
-      data.ibat_ma = signed_value * 4;
-    }
+  if (ret != ESP_OK) return ret;
+  if (raw_value == 0x8000) {
+    data.ibat_ma = 0; // Polarity changed during measurement
+  } else {
+    int16_t signed_value =
+        static_cast<int16_t>(raw_value) >> 2; // Arithmetic shift preserves sign
+    data.ibat_ma = signed_value * 4;
   }
 
   // Read VBUS (3.97mV per LSB)
   // Bits [14:2] contain the data, bits [15] and [1:0] are reserved
   ret = read_register_16(BQ25629_REG::VBUS_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.vbus_mv = (((raw_value >> 2) & 0x1FFF) * 397) / 100;
-  }
+  if (ret != ESP_OK) return ret;
+  data.vbus_mv = (((raw_value >> 2) & 0x1FFF) * 397) / 100;
 
   // Read VPMID (3.97mV per LSB)
   // Bits [14:2] contain the data, bits [15] and [1:0] are reserved
   ret = read_register_16(BQ25629_REG::VPMID_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.vpmid_mv = (((raw_value >> 2) & 0x1FFF) * 397) / 100;
-  }
+  if (ret != ESP_OK) return ret;
+  data.vpmid_mv = (((raw_value >> 2) & 0x1FFF) * 397) / 100;
 
   // Read VBAT (1.99mV per LSB)
   // Bits [12:1] contain the data, bits [15:13] and [0] are reserved
   ret = read_register_16(BQ25629_REG::VBAT_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.vbat_mv = (((raw_value >> 1) & 0x0FFF) * 199) / 100;
-  }
+  if (ret != ESP_OK) return ret;
+  data.vbat_mv = (((raw_value >> 1) & 0x0FFF) * 199) / 100;
 
   // Read VSYS (1.99mV per LSB)
   // Bits [12:1] contain the data, bits [15:13] and [0] are reserved
   ret = read_register_16(BQ25629_REG::VSYS_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.vsys_mv = (((raw_value >> 1) & 0x0FFF) * 199) / 100;
-  }
+  if (ret != ESP_OK) return ret;
+  data.vsys_mv = (((raw_value >> 1) & 0x0FFF) * 199) / 100;
 
   // Read TS (0.0961% per LSB)
   ret = read_register_16(BQ25629_REG::TS_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.ts_percent = (raw_value & 0x0FFF) * 0.0961f;
-  }
+  if (ret != ESP_OK) return ret;
+  data.ts_percent = (raw_value & 0x0FFF) * 0.0961f;
 
   // Read TDIE (0.5°C per LSB, 2's complement)
   ret = read_register_16(BQ25629_REG::TDIE_ADC, raw_value);
-  if (ret == ESP_OK) {
-    data.tdie_c = static_cast<int16_t>(raw_value & 0x0FFF);
-    if (data.tdie_c & 0x0800) { // Sign extend
-      data.tdie_c |= 0xF000;
-    }
-    data.tdie_c = data.tdie_c / 2; // 0.5°C per LSB
+  if (ret != ESP_OK) return ret;
+  data.tdie_c = static_cast<int16_t>(raw_value & 0x0FFF);
+  if (data.tdie_c & 0x0800) { // Sign extend
+    data.tdie_c |= 0xF000;
   }
+  data.tdie_c = data.tdie_c / 2; // 0.5°C per LSB
 
   return ESP_OK;
 }

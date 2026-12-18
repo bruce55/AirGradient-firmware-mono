@@ -229,7 +229,7 @@ public:
   bool charge_limit_paused() const;
 
   /// Start once, using fresh telemetry. An unsuccessful stop is retried
-  /// without extending the independent charger watchdog lease.
+  /// until VINDPM restoration is verified.
   bool start_discharge_to_limit();
   bool stop_discharge_to_limit();
   bool discharge_to_limit_pending() const { return _discharge_state != DischargeState::Idle; }
@@ -489,7 +489,13 @@ private:
 
   enum class DischargeState { Idle, Starting, Active, Stopping };
   DischargeState _discharge_state = DischargeState::Idle;
+  static constexpr uint16_t TEST_VINDPM_MV = 6000;
+  static constexpr uint64_t TEST_DURATION_MS = 5ULL * 60 * 1000;
   uint64_t _discharge_started_ms = 0;
+  uint16_t _saved_vindpm_mv = 0;
+  uint8_t _stable_usb_polls = 0;
+  uint64_t _last_usb_poll_ms = 0;
+  bool _log_after_test = false;
   bool discharge_conditions_ok(const PowerSnapshot &snapshot) const;
   void update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok);
 

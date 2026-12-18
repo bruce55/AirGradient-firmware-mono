@@ -139,6 +139,7 @@ void PowerService::set_charge_limit_enabled(bool enabled) {
   if (_charge_limit_enabled == enabled) {
     return;
   }
+  _stable_usb_polls = 0;
   _charge_limit_enabled = enabled;
   if (!enabled) {
     stop_discharge_to_limit();
@@ -176,6 +177,12 @@ bool PowerService::start_discharge_to_limit() {
   if (!_charge_limit_enabled || _bms == nullptr || discharge_to_limit_pending()) {
     return false;
   }
+  if (!charge_limit_paused() || _stable_usb_polls < 2 ||
+      RTOS::get_time_ms() - _last_usb_poll_ms > 10000) {
+    AG_LOGW(TAG, "VINDPM: wait for stable USB and paused charging");
+    return false;
+  }
+  _stable_usb_polls = 0;
   _discharge_state = DischargeState::Starting;
   _discharge_started_ms = RTOS::get_time_ms();
   (void)poll_bms();
@@ -187,18 +194,20 @@ bool PowerService::stop_discharge_to_limit() {
     return true;
   }
   _discharge_state = DischargeState::Stopping;
-  if (_bms == nullptr || !_bms->set_battery_discharge_lease(false)) {
+  if (_bms == nullptr || !_bms->set_vindpm_mv(_saved_vindpm_mv)) {
+    AG_LOGE(TAG, "VINDPM restore pending %u mV", _saved_vindpm_mv);
     return false;
   }
-  AG_LOGI(TAG, "Battery discharge stopped");
+  AG_LOGI(TAG, "VINDPM restored %u mV", _saved_vindpm_mv);
+  _log_after_test = true;
   _discharge_state = DischargeState::Idle;
-  _applied_charge_enabled = false; // The stop write also clears EN_CHG.
+  _applied_charge_enabled.reset(); // Reassert policy even after a charger reset.
   reconcile_charging();
   return true;
 }
 
 bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
-  // Conservative operating envelope for this optional BAT-sink use.
+  // Conservative operating envelope for this bench test.
   constexpr float MIN_BATTERY_V = 3.5f;
   constexpr float MAX_BATTERY_V = 4.25f;
   constexpr float MIN_INPUT_V = 4.5f;
@@ -216,7 +225,13 @@ bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
          t.die_temperature_c <= MAX_DIE_TEMPERATURE_C &&
          t.pmid_voltage_mv != BmsInvalid::VOLTAGE_MV && t.pmid_voltage_mv >= PMID_HEALTHY_MIN_MV &&
          bms_power_source_has_external_input(b.power_source) && b.is_charging_state_valid() &&
-         !b.thermal_regulation && !b.vsys_regulation && !b.input_voltage_regulation &&
+         !b.thermal_regulation && !b.vsys_regulation && !b.input_current_regulation &&
+         (!b.input_voltage_regulation || _discharge_state == DischargeState::Active) &&
+         b.charging_state == BmsChargingState::NotCharging &&
+         t.input_current_ma != BmsInvalid::CURRENT_MA &&
+         t.system_voltage_mv != BmsInvalid::VOLTAGE_MV && t.system_voltage_mv > 0 &&
+         s.fg_current_ma != BmsInvalid::CURRENT_MA &&
+         s.fg_internal_temperature_c > -40 && s.fg_internal_temperature_c < 100 &&
          !b.safety_timer_expired && !b.watchdog_expired;
 }
 
@@ -224,28 +239,28 @@ void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool
   if (!discharge_to_limit_pending()) {
     return;
   }
-  constexpr uint64_t MAX_DISCHARGE_MS = 60ULL * 60 * 60 * 1000;
   const bool starting = _discharge_state == DischargeState::Starting;
+  uint16_t mv = 0;
   if (_discharge_state == DischargeState::Stopping || !fg_flags_ok ||
       !discharge_conditions_ok(snapshot) ||
-      RTOS::get_time_ms() - _discharge_started_ms >= MAX_DISCHARGE_MS) {
+      RTOS::get_time_ms() - _discharge_started_ms >= TEST_DURATION_MS ||
+      !_bms->read_idle_vindpm_mv(mv) ||
+      (starting ? (mv < 3800 || mv >= TEST_VINDPM_MV) : mv != TEST_VINDPM_MV)) {
     if (starting) {
-      _discharge_state = DischargeState::Idle; // No sink write was attempted.
+      _discharge_state = DischargeState::Idle;
     } else {
       (void)stop_discharge_to_limit();
     }
     return;
   }
-
-  if (!_bms->set_battery_discharge_lease(true)) {
-    // The write may have reached the chip even if the acknowledgement failed.
-    (void)stop_discharge_to_limit();
-    return;
-  }
-  _applied_charge_enabled = false;
-  _discharge_state = DischargeState::Active;
   if (starting) {
-    AG_LOGI(TAG, "Battery discharge started at %u%%", snapshot.fg_soc_percent);
+    _saved_vindpm_mv = mv; // An unacknowledged write may still reach the IC.
+    if (!_bms->set_vindpm_mv(TEST_VINDPM_MV)) {
+      (void)stop_discharge_to_limit();
+      return;
+    }
+    _discharge_state = DischargeState::Active;
+    AG_LOGI(TAG, "VINDPM test %u -> %u mV, CHG=HIZ=FORCE_IBATDIS=0", mv, TEST_VINDPM_MV);
   }
 }
 
@@ -338,6 +353,14 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     status.charger_status = bms_status;
   }
 
+  if (discharge_to_limit_pending() || _log_after_test) {
+    const char *phase = _discharge_state == DischargeState::Starting ? "before" :
+                        _discharge_state == DischargeState::Active ? "during" :
+                        _discharge_state == DischargeState::Stopping ? "restoring" : "after";
+    AG_LOGI(TAG, "VINDPM %s VBUS=%.3fV adc_ok=%d status_ok=%d", phase,
+            status.charging_voltage, telemetry_ok, status_ok);
+    _log_after_test = false;
+  }
   _log_poll_snapshot(status);
 
   // PMID boost recovery (safety net): re-kick if vpmid collapsed on battery.
@@ -415,7 +438,10 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     s_charge_limit_latched = _charge_limit_latched;
     s_charge_limit_thermal_block = _thermal_charge_disabled;
   }
-  update_discharge_to_limit(status, fg_flags_ok);
+  if (!status_ok || !bms_power_source_has_external_input(bms_status.power_source)) {
+    _stable_usb_polls = 0;
+  }
+  update_discharge_to_limit(status, fg_flags_ok && telemetry_ok && status_ok && !pm_invalid_hint);
   reconcile_charging();
 
   return status;
@@ -564,11 +590,28 @@ bool PowerService::poll_charging_status(BmsChargingState &state) {
 bool PowerService::poll_status(BmsStatus &status) {
   status = BmsStatus{};
   const bool ok = _bms != nullptr && _bms->read_status(status);
-  if (discharge_to_limit_pending() &&
-      (_discharge_state == DischargeState::Stopping || !ok ||
-       !bms_power_source_has_external_input(status.power_source) || status.thermal_regulation ||
-       status.input_voltage_regulation || status.watchdog_expired)) {
-    (void)stop_discharge_to_limit();
+  const bool healthy = ok && bms_power_source_has_external_input(status.power_source) &&
+                       status.charging_state == BmsChargingState::NotCharging &&
+                       !status.thermal_regulation && !status.vsys_regulation &&
+                       !status.input_current_regulation && !status.safety_timer_expired &&
+                       !status.watchdog_expired;
+  if (discharge_to_limit_pending()) {
+    if (_discharge_state == DischargeState::Stopping || !healthy ||
+        RTOS::get_time_ms() - _discharge_started_ms >= TEST_DURATION_MS) {
+      (void)stop_discharge_to_limit();
+    }
+  } else if (healthy && !status.input_voltage_regulation && charge_limit_paused()) {
+    const auto now = RTOS::get_time_ms();
+    const auto elapsed = now - _last_usb_poll_ms;
+    if (!_stable_usb_polls || elapsed > 15000) {
+      _stable_usb_polls = 1;
+      _last_usb_poll_ms = now;
+    } else if (elapsed >= 5000) {
+      _stable_usb_polls = 2;
+      _last_usb_poll_ms = now;
+    }
+  } else {
+    _stable_usb_polls = 0;
   }
   if (!ok) {
     AG_LOGW(TAG, "poll_status: read_status() failed");

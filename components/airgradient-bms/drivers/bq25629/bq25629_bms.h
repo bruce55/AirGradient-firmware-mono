@@ -51,7 +51,8 @@ public:
   bool set_pmid_enabled(bool enabled) override;
   bool resync_pmid() override;
   bool set_charge_enable(bool enabled) override;
-  bool set_battery_discharge_lease(bool enabled) override;
+  bool read_idle_vindpm_mv(uint16_t &mv) override;
+  bool set_vindpm_mv(uint16_t mv) override;
   bool set_charge_current_ma(uint16_t current_ma) override;
   bool set_watchdog_timeout_ms(uint32_t timeout_ms) override;
 

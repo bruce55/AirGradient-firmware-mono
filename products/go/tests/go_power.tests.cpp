@@ -58,7 +58,8 @@ public:
   IMPLEMENT_MOCK1(set_pmid_enabled);
   IMPLEMENT_MOCK0(resync_pmid);
   IMPLEMENT_MOCK1(set_charge_enable);
-  IMPLEMENT_MOCK1(set_battery_discharge_lease);
+  IMPLEMENT_MOCK1(read_idle_vindpm_mv);
+  IMPLEMENT_MOCK1(set_vindpm_mv);
   IMPLEMENT_MOCK1(set_charge_current_ma);
   IMPLEMENT_MOCK1(set_watchdog_timeout_ms);
 
@@ -2392,7 +2393,7 @@ TEST_CASE("sleep policy is independent of GPS and uses the Idle interval",
   }
 }
 
-TEST_CASE("active discharge only renews while above 60% with fresh safe telemetry",
+TEST_CASE("VINDPM test runs only while above 60% with fresh safe telemetry",
           "[PowerService][charge_limit][discharge]") {
   invalidate_rtc_app_state_for_test();
   ScopedMockRTOS clock;
@@ -2412,6 +2413,8 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
   int16_t cell_c = 25;
   int16_t die_c = 38;
   uint16_t pmid_mv = 5000;
+  bool dpm = false;
+  bool adc_ok = true;
   bool watchdog_expired = false;
   STUB_FG_READS(fg, 85, 0);
   ALLOW_CALL(fg, read_soc_percent(trompeloeil::_)).LR_SIDE_EFFECT(_1 = soc).LR_RETURN(soc_ok);
@@ -2420,20 +2423,36 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
   ALLOW_CALL(bms, read_telemetry(trompeloeil::_))
       .LR_SIDE_EFFECT(_1.charging_voltage = source == BmsPowerSource::UsbDcp ? 5.1f : 0.0f;
                       _1.battery_voltage = 3.9f; _1.battery_temperature_c = cell_c;
+                      _1.input_current_ma = 50; _1.system_voltage_mv = 3900;
                       _1.pmid_voltage_mv = pmid_mv; _1.die_temperature_c = die_c)
-      .RETURN(true);
+      .LR_RETURN(adc_ok);
   ALLOW_CALL(bms, read_status(trompeloeil::_))
       .LR_SIDE_EFFECT(_1.charging_state = BmsChargingState::NotCharging; _1.power_source = source;
-                      _1.watchdog_expired = watchdog_expired)
+                      _1.input_voltage_regulation = dpm; _1.watchdog_expired = watchdog_expired)
       .RETURN(true);
 
+  uint16_t mv = 4440;
+  bool idle_ok = true;
+  ALLOW_CALL(bms, read_idle_vindpm_mv(trompeloeil::_)).LR_SIDE_EFFECT(_1 = mv).LR_RETURN(idle_ok);
+  power.poll_bms();
+  BmsStatus usb;
+  CHECK_FALSE(power.start_discharge_to_limit());
+  REQUIRE(power.poll_status(usb));
+  CHECK_FALSE(power.start_discharge_to_limit());
+  now += 5000;
+  REQUIRE(power.poll_status(usb));
+
+  SECTION("unsafe controls or failed read prevent any write") {
+    idle_ok = false;
+    CHECK_FALSE(power.start_discharge_to_limit());
+  }
   SECTION("plugging in with the limit on never starts discharge") {
-    FORBID_CALL(bms, set_battery_discharge_lease(trompeloeil::_));
+    FORBID_CALL(bms, set_vindpm_mv(trompeloeil::_));
     power.poll_bms();
     CHECK_FALSE(power.discharge_to_limit_pending());
   }
   SECTION("won't start at the target or on battery") {
-    FORBID_CALL(bms, set_battery_discharge_lease(trompeloeil::_));
+    FORBID_CALL(bms, set_vindpm_mv(trompeloeil::_));
     soc = 60;
     CHECK_FALSE(power.start_discharge_to_limit());
     source = BmsPowerSource::OtgMode;
@@ -2442,84 +2461,112 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
   }
   SECTION("ambiguous start failure always attempts to clear") {
     trompeloeil::sequence writes;
-    REQUIRE_CALL(bms, set_battery_discharge_lease(true)).IN_SEQUENCE(writes).RETURN(false);
-    REQUIRE_CALL(bms, set_battery_discharge_lease(false)).IN_SEQUENCE(writes).RETURN(true);
+    REQUIRE_CALL(bms, set_vindpm_mv(6000)).IN_SEQUENCE(writes).RETURN(false);
+    REQUIRE_CALL(bms, set_vindpm_mv(4440)).IN_SEQUENCE(writes).RETURN(true);
     CHECK_FALSE(power.start_discharge_to_limit());
     CHECK_FALSE(power.discharge_to_limit_pending());
   }
   SECTION("refreshes on safe polls and stops for target, hazards or cancellation") {
     {
-      REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(6000)).RETURN(true);
       CHECK(power.start_discharge_to_limit());
       CHECK(power.discharge_to_limit_pending());
     }
     {
-      REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
+      mv = 6000;
+      dpm = true;
+      REQUIRE(power.poll_status(usb));
+      FORBID_CALL(bms, set_vindpm_mv(trompeloeil::_));
       now += PowerService::CHARGE_CHECK_INTERVAL_MS;
+      power.poll_bms();
+    }
+    REQUIRE(power.discharge_to_limit_pending());
+    SECTION("lost PM validity stops the experiment") {
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
+      power.poll_bms(true);
+    }
+    SECTION("fast poll deadline restores without waiting for full telemetry") {
+      now = 42 + 5000 + 300000;
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
+      REQUIRE(power.poll_status(usb));
+    }
+    SECTION("failed readback restores") {
+      idle_ok = false;
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
+      power.poll_bms();
+    }
+    SECTION("failed ADC restores") {
+      adc_ok = false;
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
+      power.poll_bms();
+    }
+    SECTION("cancel restores and does not automatically resume") {
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
+      REQUIRE(power.stop_discharge_to_limit());
       power.poll_bms();
     }
     SECTION("60% stops and leaves the 50-60% charge inhibit armed") {
       soc = 60;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
       CHECK(power.charge_limit_paused());
     }
     SECTION("unplug stops on the fast status poll") {
       source = BmsPowerSource::OtgMode;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       BmsStatus status;
       CHECK(power.poll_status(status));
     }
     SECTION("SOC read failure stops even if charger estimates a high SOC") {
       soc_ok = false;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("gauge status read failure stops") {
       flags_ok = false;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("gauge resets stop the operation") {
       flags = FgFlags::ITPOR;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("thermal changes stop the operation") {
       cell_c = 48;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("hot charger or missing PMID stops the operation") {
       die_c = 70;
       pmid_mv = 0;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("a charger watchdog expiry never restarts discharge") {
       watchdog_expired = true;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     SECTION("timeout stops without reaching target") {
-      now += 60ULL * 60 * 60 * 1000;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      now += 300000 - PowerService::CHARGE_CHECK_INTERVAL_MS;
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
-    SECTION("turning the limit off clears the sink before ordinary charging") {
+    SECTION("turning the limit off restores VINDPM before ordinary charging") {
       trompeloeil::sequence writes;
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).IN_SEQUENCE(writes).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).IN_SEQUENCE(writes).RETURN(true);
       REQUIRE_CALL(bms, set_charge_enable(true)).IN_SEQUENCE(writes).RETURN(true);
       power.set_charge_limit_enabled(false);
     }
-    SECTION("a failed cancel is retried without renewing the discharge lease") {
-      FORBID_CALL(bms, set_battery_discharge_lease(true));
+    SECTION("a failed cancel is retried without raising VINDPM again") {
+      FORBID_CALL(bms, set_vindpm_mv(6000));
       {
-        REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(false);
+        REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(false);
         CHECK_FALSE(power.stop_discharge_to_limit());
         CHECK(power.discharge_to_limit_pending());
       }
-      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE_CALL(bms, set_vindpm_mv(4440)).RETURN(true);
       power.poll_bms();
     }
     CHECK_FALSE(power.discharge_to_limit_pending());

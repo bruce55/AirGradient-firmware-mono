@@ -290,21 +290,33 @@ These checks also cover USB connected during sleep. Once the limit has
 paused charging at the cap, the normal measurement wake checks for a
 refill. Charge checks add some wake time when the setting is enabled.
 
-### One-time Discharge to 60%
+### VINDPM bench experiment
 
-With the charge limit on and Go awake on USB, open the same menu and
-confirm **Discharge to 60%**. The BQ25629 applies an approximately 30 mA
-load on BAT while keeping charging off. The operation does not use HIZ
-or reconfigure VINDPM or PMID. Use **Cancel discharge** to stop manually.
-Reaching 60%, losing USB, invalid or unsuitable battery/charger telemetry,
-shutdown, or switching the limit off cancels the operation. It also stops
-after 60 hours and does not start automatically after reboot.
+On this experimental branch, select **Settings > Operations > Charge limit >
+50-60%** with stable 5 V USB and gauge SOC above 60%. Wait for charging
+to pause and two good status polls at least five seconds apart. Confirm
+**VINDPM 6V 5min** once. **Cancel VINDPM** restores the saved setting.
+The action is volatile. The charge limit itself remains persistent.
 
-While active, Go stays awake and renews the charger's 50-second hardware
-watchdog only after checking fresh measurements. If renewals stop, the
-charger clears the forced load and restores watchdog-reset register defaults.
-Go initialization clears the load before applying its normal charger setup.
-The 50–60% charge-limit setting remains independent of this action.
+Go checks that charging, HIZ and forced BAT discharge are off and reads
+the previous VINDPM. It writes 6000 mV to REG08 and verifies the result.
+Only during the test is VINDPM regulation expected. The test ends on the
+first poll at or after five minutes, SOC at or below 60%, USB loss, failed
+safety checks or a mode change. Failed restores stay pending for retry.
+The forced sink action is unavailable in this build.
+
+Compare serial logs before, during and after. Look for negative signed FG
+current, reduced charger IBUS, stable VSYS and PMID, and fresh samples with
+`SPS30_valid=1`. Compare the external USB meter separately because IBUS
+only measures current through the VBUS-to-PMID path. Compare raw ambient
+temperature in the measurement log with pack NTC, charger die and FG internal
+temperature under the same workload. Supplement is a hypothesis.
+
+The [TI data sheet](https://www.ti.com/lit/ds/symlink/bq25629.pdf) gives
+REG08 a 40 mV step and a 4600 mV power-on default. It lists no watchdog
+reset for this field. Go leaves the charger watchdog configuration alone
+and verifies 4600 mV at charger initialization. A stuck bus or stalled MCU
+can prevent timely restoration. Supervise the test and verify recovery.
 
 ## Charging-Only Light Sleep
 

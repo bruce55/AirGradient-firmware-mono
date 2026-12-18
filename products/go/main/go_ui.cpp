@@ -52,8 +52,8 @@ static constexpr uint8_t TOUCH_LED_COUNT = 3;
 static const char *const BUZZER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t BUZZER_COUNT = 2;
 
-static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%", "Discharge to 60%",
-                                                   "Cancel discharge"};
+static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%", "VINDPM 6V 5min",
+                                                   "Cancel VINDPM"};
 static constexpr uint8_t CHARGE_LIMIT_DISCHARGE = 2;
 static constexpr uint8_t CHARGE_LIMIT_CANCEL_DISCHARGE = 3;
 
@@ -2131,7 +2131,7 @@ void UIManager::populate_confirm_rows(DisplayValues &v) const {
   } else if (_confirm_source_setting == SettingId::Co2Calibration) {
     question = "Calibrate CO2?";
   } else if (_confirm_source_setting == SettingId::ChargeLimit) {
-    question = "Discharge to 60%?";
+    question = "VINDPM 6V 5min?";
   } else if (_confirm_source_setting == SettingId::FgLearning) {
     question = "Start Battery Calibration?";
   }
