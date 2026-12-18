@@ -32,6 +32,7 @@
 
 #include "go_board.h"
 #include "go_power.h"
+#include "go_display_refresh.h"
 #include "hal/fuel_gauge_device.h"
 #include "rtos.h"
 
@@ -2428,6 +2429,53 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
                       _1.watchdog_expired = watchdog_expired)
       .RETURN(true);
 
+  SECTION("USB waiting, verified sink, stop and full use distinct header states") {
+    power.set_charge_limit_enabled(true, 60, true, 1);
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    auto icon = [&] {
+      return BatteryStatus{soc, false, bms_power_source_has_external_input(source),
+                           power.sink_active()}
+          .icon();
+    };
+    {
+      FORBID_CALL(bms, set_battery_discharge_lease(trompeloeil::_));
+      for (int i = 0; i < 120; ++i) {
+        power.poll_bms();
+        REQUIRE(power.auto_minutes() > 0);
+        REQUIRE(icon() == BatteryIcon::Plug);
+        now += 30000;
+      }
+    }
+    REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
+    power.poll_bms();
+    REQUIRE(icon() == BatteryIcon::Discharge);
+    REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+    SECTION("stop") {
+      REQUIRE(power.stop_discharge_to_limit());
+      CHECK(icon() == BatteryIcon::Plug);
+    }
+    SECTION("unplug and replug") {
+      BmsStatus status{};
+      source = BmsPowerSource::None;
+      power.poll_status(status);
+      CHECK(icon() == BatteryIcon::Level);
+      source = BmsPowerSource::UsbDcp;
+      power.poll_bms();
+      CHECK(icon() == BatteryIcon::Plug);
+      CHECK(power.auto_minutes() == 60);
+    }
+    SECTION("off") {
+      REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+      power.set_charge_limit_enabled(false);
+      CHECK(icon() == BatteryIcon::Plug);
+    }
+    SECTION("charge full") {
+      REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+      REQUIRE(power.set_charge_full(true));
+      CHECK_FALSE(power.start_discharge_to_limit());
+      CHECK(icon() == BatteryIcon::Plug);
+    }
+  }
   SECTION("all six ranges hold the latch throughout the band") {
     const auto target = GENERATE(30, 40, 50, 60, 70, 80);
     power.set_charge_limit_enabled(true, target);

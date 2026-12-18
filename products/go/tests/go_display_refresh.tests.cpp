@@ -91,7 +91,7 @@ TEST_CASE("Display refresh: returning Home paints the header deferred by menu na
   DisplayRefreshPolicy policy;
   policy.completed(RefreshMode::Full, 1000);
 
-  // BLE, charging, or GPS can change while menu frames leave the header untouched.
+  // BLE, SOC, or GPS can change while menu frames leave the header untouched.
   for (uint32_t now : {1500u, 2000u}) {
     const auto menu = policy.menu_update(false);
     REQUIRE(menu.mode == RefreshMode::Partial);
@@ -168,4 +168,34 @@ TEST_CASE("Display refresh: limits remain configurable", "[display][refresh]") {
   CHECK(policy.home_update(true, false, 1999, MAX_PARTIAL_OPS, 1000).mode == RefreshMode::Partial);
   CHECK(policy.home_update(true, false, 2000, MAX_PARTIAL_OPS, 1000).mode == RefreshMode::Fast);
   CHECK(policy.home_update(false, false, 2000, 1, 1000).mode == RefreshMode::Full);
+}
+
+TEST_CASE("Menu power icons repaint the panel on lease boundaries only", "[display][refresh]") {
+  DisplayRefreshPolicy policy;
+  const BatteryStatus waiting{85, false, true, false};
+  const BatteryStatus active{85, false, true, true};
+  const BatteryStatus unplugged{85, false, false, false};
+  const BatteryStatus charging{85, true, true, false};
+  CHECK(waiting.icon() == BatteryIcon::Plug);
+  CHECK(active.icon() == BatteryIcon::Discharge);
+  CHECK(unplugged.icon() == BatteryIcon::Level);
+  CHECK(charging.icon() == BatteryIcon::Charging);
+  const BatteryStatus stale{85, false, false, true};
+  CHECK(stale.icon() == BatteryIcon::Level);
+  const BatteryStatus conflict{85, true, true, true};
+  CHECK(conflict.icon() == BatteryIcon::Charging);
+  CHECK(BatteryStatus{}.icon() == BatteryIcon::Hidden);
+  auto transfer_y = [&](BatteryStatus from, BatteryStatus to) {
+    const auto result = policy.menu_update(false, from, to);
+    CHECK(result.mode == RefreshMode::Partial);
+    return go_display_geometry::partial_region(result.full_canvas_partial).y;
+  };
+  CHECK(transfer_y(waiting, waiting) == go_display_geometry::BODY_Y);
+  CHECK(transfer_y(waiting, {84, false, true, false}) == go_display_geometry::BODY_Y);
+  CHECK(transfer_y(waiting, active) == 0);
+  CHECK(transfer_y(active, waiting) == 0);
+  CHECK(transfer_y(active, unplugged) == 0);
+  CHECK(transfer_y(unplugged, waiting) == 0);
+  CHECK(transfer_y(active, charging) == 0);
+  CHECK(transfer_y(charging, waiting) == 0);
 }

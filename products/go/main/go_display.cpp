@@ -706,7 +706,7 @@ bool is_shutdown_screen(Screen screen) {
 bool is_navigable(Screen screen) { return is_home_like(screen) || is_list_screen(screen); }
 
 // A "menu-navigation" screen is any navigable screen except Home.
-// Menu transitions use body-only Partial; returning Home includes the header.
+// Menu partials include the header on power icon changes and returns to Home.
 bool is_menu_navigation_screen(Screen screen) {
   return is_navigable(screen) && screen != Screen::Home;
 }
@@ -1399,9 +1399,11 @@ bool DisplayService::update(const DisplayValues &values, bool wait) {
   if (_initial_refresh_pending) {
     _pending_mode = RefreshMode::Full;
   } else if (values.screen == Screen::TrackingStatus) {
-    // Status never refreshes the top bar, even on entry or beyond the partial budget.
-    // Its non-session classification keeps the worker's transfer body-only.
-    _pending_mode = RefreshMode::Partial;
+    // Keep status updates differential even beyond the partial budget.
+    const auto decision =
+        _refresh_policy.menu_update(false, _prev_state.header.battery, values.header.battery);
+    _pending_mode = decision.mode;
+    _pending_full_canvas_partial = decision.full_canvas_partial;
     _menu_exited = true;
   } else if (crossing_session_boundary) {
     // Mandatory Full on the session boundary, regardless of the cooldown.
@@ -1424,7 +1426,8 @@ bool DisplayService::update(const DisplayValues &values, bool wait) {
     _pending_mode = decision.mode;
     _pending_full_canvas_partial = decision.full_canvas_partial;
   } else if (menu_navigation) {
-    const auto decision = _refresh_policy.menu_update(values.screen == Screen::Home);
+    const auto decision = _refresh_policy.menu_update(
+        values.screen == Screen::Home, _prev_state.header.battery, values.header.battery);
     _pending_mode = decision.mode;
     _pending_full_canvas_partial = decision.full_canvas_partial;
     _menu_exited = true;
@@ -1727,15 +1730,15 @@ void DisplayService::_draw_status_bar(const DisplayHeader &header) {
   }
 
   // Right-pinned group, spaced by visible glyph bounds rather than font bearings.
-  const bool battery_visible = header.battery.pct != 0xFFu || header.battery.is_charging;
-  const bool plug_visible =
-      battery_visible && header.battery.is_plugged_in && !header.battery.is_charging;
-  const uint16_t battery = battery_glyph(header.battery.is_charging, header.battery.pct);
+  const auto icon = header.battery.icon();
+  const bool battery_visible = icon != BatteryIcon::Hidden;
+  const bool plug_visible = icon == BatteryIcon::Plug;
+  const bool arrow = icon == BatteryIcon::Discharge;
+  const uint16_t battery = battery_glyph(icon == BatteryIcon::Charging, header.battery.pct);
   u8g2_SetFont(&_u8g2, u8g2_font_siji_t_6x10);
   const int battery_offset = u8g2_GetXOffsetGlyph(&_u8g2, battery);
   const int battery_width = _u8g2.font_decode.glyph_width;
   const int plug_offset = u8g2_GetXOffsetGlyph(&_u8g2, PLUG_GLYPH);
-  const bool arrow = plug_visible && header.battery.sink_active;
   const int plug_width = arrow ? 7 : (plug_visible ? _u8g2.font_decode.glyph_width : 0);
   const auto layout = go_display_geometry::status_right_layout(SCREEN_W, battery_width, plug_width,
                                                                STATUS_ICON_GAP, TRACKING_RADIUS);

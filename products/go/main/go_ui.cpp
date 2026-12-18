@@ -2534,6 +2534,13 @@ bool UIManager::sync_charge(const ChargeView &view) {
       _screen == Screen::SettingsChoice && _editing_setting_id == SettingId::Discharge;
   const auto old = _charge;
   _charge = view;
+  // Menu screens suppress normal background paints. A lease edge must still
+  // submit a frame even when this menu has no charge-related rows.
+  if (old.active != view.active && is_on_menu_screen() && _screen != Screen::GettingStarted)
+    return true;
+  if ((menu || details || _screen == Screen::Operations) &&
+      (old.usb != view.usb || old.charging != view.charging))
+    return true;
   if (_screen == Screen::Operations)
     return old.override_on != view.override_on ||
            (view.override_on && (old.full != view.full || old.charging != view.charging));

@@ -109,13 +109,6 @@ struct FgLearningDashboardData {
   const char *fail_reason = nullptr;   ///< static string; shown on Failed/Complete, nullptr if none
 };
 
-struct BatteryStatus {
-  uint8_t pct = 0xFF; // 0xFF = no data
-  bool is_charging = false;
-  bool is_plugged_in = false;
-  bool sink_active = false;
-};
-
 struct ConnectivityStatus {
   bool ble_enabled = false;
   bool ble_connected = false;

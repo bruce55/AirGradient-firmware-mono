@@ -239,8 +239,9 @@ blocks. This keeps the framebuffer immutable until the waveform and all
 SSD1680 RAM writes finish.
 
 Partial updates use a direct full-width framebuffer span. Body updates pass
-bytes 288–3999 (rows 18–249, 3712 bytes). Setup-session updates, returns from
-menus to Home, and Home header updates during cooldown pass bytes 0–3999 (the
+bytes 288–3999 (rows 18–249, 3712 bytes). Setup-session updates, power icon
+changes in menus, returns to Home, and Home header updates during cooldown
+pass bytes 0–3999 (the
 full 128×250 canvas). The driver copies either span into the DMA
 bounce buffer before its synchronous SPI transfer, so no intermediate region
 buffer is required.
@@ -305,17 +306,17 @@ and [`DisplayService::update()`](../main/go_display.cpp).
 
 The first matching rule wins:
 
-1. Destination `TrackingStatus`: body-only Partial.
+1. Destination `TrackingStatus` uses Partial and includes the header on power icon changes.
 2. Crossing a setup-session boundary: Full.
 3. Within a setup session: full-canvas Partial.
 4. Home → Home, or a lock-state change returning to Home: apply the cooldown
    policy below, including the header when it changes.
-5. Other menu navigation: Partial, covering the full canvas when returning Home
-   and only the body otherwise. Entry to pairing or shutdown bypasses this rule.
+5. Other menu navigation uses Partial, covering the full canvas when returning
+   Home or changing the power icon and only the body otherwise. Entry to pairing or shutdown bypasses this rule.
 6. Other updates: Full when cleanup is due; otherwise Fast for pending menu
    cleanup or non-navigable screens, and Partial for eligible navigable updates.
 
-Ordinary menu navigation defers header changes and cleanup. Returning Home paints
+Ordinary menu navigation defers other header changes and cleanup. Returning Home paints
 the current header in the same Partial refresh as the dashboard, even if its
 values match the last menu submission. This does not reset the cleanup counter
 or restart the cooldown. Locking from a menu, by Power button or auto-lock,
@@ -472,8 +473,8 @@ Screen dispatch:
   Tracking. Status is selected on entry.
 - **TrackingStatus:** Session and GPS views use nine rows of at most 19 characters,
   above the snackbar. Only Exit, Back, and the view switch are selectable.
-  Updates are always body-only Partial (Y=18..249), leaving the top bar unchanged;
-  cleanup resumes after exit. See [Tracking Status](ui_manager.md#tracking-status).
+  Partial updates include the top bar only when the power icon changes.
+  Cleanup resumes after exit. See [Tracking Status](ui_manager.md#tracking-status).
 - **PairingPasskey:** "Bluetooth Pairing" title (`helvB14_tf`, baseline
   y=35), 3 px-thick divider at y=49 (shared chrome with `Shutdown*`),
   6-digit passkey (`logisoso32_tr`, baseline y=145), and "Enter on

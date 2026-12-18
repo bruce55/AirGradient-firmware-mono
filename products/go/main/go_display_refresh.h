@@ -2,6 +2,27 @@
 
 #include <cstdint>
 
+enum class BatteryIcon : uint8_t { Hidden, Level, Charging, Plug, Discharge };
+
+struct BatteryStatus {
+  uint8_t pct = 0xFF; // 0xFF = no data
+  bool is_charging = false;
+  bool is_plugged_in = false;
+  bool sink_active = false;
+
+  // Only a confirmed sink on external power may replace the stock plug.
+  // Auto settings, countdown and the sign of gauge current do not select it.
+  constexpr BatteryIcon icon() const {
+    if (is_charging)
+      return BatteryIcon::Charging;
+    if (pct == 0xFF)
+      return BatteryIcon::Hidden;
+    if (!is_plugged_in)
+      return BatteryIcon::Level;
+    return sink_active ? BatteryIcon::Discharge : BatteryIcon::Plug;
+  }
+};
+
 enum class RefreshMode : uint8_t {
   Full,    ///< Full GC waveform; rebuilds the basemap.
   Fast,    ///< Full-screen fast waveform.
@@ -22,9 +43,11 @@ public:
 
   uint8_t differential_ops() const { return _differential_ops; }
 
-  DisplayRefreshDecision menu_update(bool returning_home) const {
-    // Returning Home must paint header changes deferred during menu navigation.
-    return {RefreshMode::Partial, returning_home};
+  DisplayRefreshDecision menu_update(bool returning_home, BatteryStatus before = {},
+                                     BatteryStatus after = {}) const {
+    // A body-only transfer leaves the old power icon on the physical panel.
+    // Include the header on icon transitions, not on each countdown or SOC tick.
+    return {RefreshMode::Partial, returning_home || before.icon() != after.icon()};
   }
 
   DisplayRefreshDecision home_update(bool header_changed, bool menu_cleanup_due, uint32_t now_ms,

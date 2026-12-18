@@ -360,6 +360,9 @@ TEST_CASE("Operations battery menus retain focus and use live status",
   view.soc = 65;
   CHECK(ui.sync_charge(view));
   CHECK_FALSE(ui.sync_charge(view));
+  auto waiting = make_default_ctx();
+  waiting.battery = {65, false, true, false};
+  CHECK(ui.build_values(waiting).header.battery.icon() == BatteryIcon::Plug);
   open_row(ui, "Status Wait 6:00");
   REQUIRE(ui.showing_battery_details());
   auto values = ui.build_values(make_default_ctx());
@@ -396,6 +399,47 @@ TEST_CASE("Operations battery menus retain focus and use live status",
   CHECK_FALSE(ui.build_values(ctx).header.battery.sink_active);
   ctx.battery.sink_active = true;
   CHECK(ui.build_values(ctx).header.battery.sink_active);
+}
+
+TEST_CASE("Operations replaces a retained discharge arrow before the next countdown",
+          "[UIManager][charge_limit][refresh]") {
+  UIManager ui(DEFAULT_UI_CONFIG);
+  go_to_group(ui, "Operations");
+  open_row(ui, "Charge limit Off");
+  open_row(ui, "50-60%");
+  open_row(ui, "Discharge");
+  open_row(ui, "Auto discharge");
+  ChargeView view{};
+  view.usb = view.ready = view.active = true;
+  view.soc = 85;
+  REQUIRE(ui.sync_charge(view));
+  auto ctx = make_default_ctx();
+  ctx.battery = {85, false, true, true};
+  auto before = ui.build_values(ctx);
+  REQUIRE(before.header.battery.icon() == BatteryIcon::Discharge);
+  double_press(ui);
+  REQUIRE(ui.current_screen() == Screen::Operations);
+  // The lease ends asynchronously while the user stays in Operations.
+  view.usb = view.ready = view.active = false;
+  REQUIRE(ui.sync_charge(view));
+  ctx.battery = {85, false, false, false};
+  const auto unplugged = ui.build_values(ctx);
+  DisplayRefreshPolicy policy;
+  REQUIRE(policy.menu_update(false, before.header.battery, unplugged.header.battery)
+              .full_canvas_partial);
+  view.usb = view.ready = true;
+  view.minutes = 1440;
+  REQUIRE(ui.sync_charge(view));
+  ctx.battery.is_plugged_in = true;
+  const auto replugged = ui.build_values(ctx);
+  CHECK(policy.menu_update(false, unplugged.header.battery, replugged.header.battery)
+            .full_canvas_partial);
+  open_row(ui, "Discharge", ctx);
+  const auto waiting = ui.build_values(ctx);
+  CHECK(std::string(waiting.list.rows[2].text) == "Status Wait 24:00");
+  CHECK(waiting.header.battery.icon() == BatteryIcon::Plug);
+  CHECK_FALSE(policy.menu_update(false, replugged.header.battery, waiting.header.battery)
+                  .full_canvas_partial);
 }
 
 TEST_CASE("UIManager: Play Melody belongs to Hardware Test", "[UIManager][hwtest][melody]") {
