@@ -441,7 +441,7 @@ public:
 
   // --- User charge limit ---
   static constexpr uint8_t CHARGE_STOP_PERCENT = 60;
-  static constexpr uint8_t CHARGE_RESUME_PERCENT = 55;
+  static constexpr uint8_t CHARGE_RESUME_PERCENT = 50;
   static constexpr uint32_t CHARGE_CHECK_INTERVAL_MS = 30000;
 
   // --- Battery temperature thresholds ---

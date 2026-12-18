@@ -269,8 +269,8 @@ initializer and begin a new session. Uptime is not part of `RtcAppState`, and
 ## Optional 60% Charge Limit
 
 On-device **Settings > Operations > Charge limit** selects **Off** (default)
-or **60%**. A successful save takes effect immediately. When enabled, charging
-stops when the fuel gauge reports at least 60% and resumes at 55% or below.
+or **50-60%**. A successful save takes effect immediately. When enabled, charging
+stops when the fuel gauge reports at least 60% and resumes at 50% or below.
 The two thresholds avoid frequent toggling around 60%. Switching to Off
 restores ordinary charging, subject to the temperature and factory manual
 inhibits. Factory battery calibration ignores the user limit.

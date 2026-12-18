@@ -1057,7 +1057,7 @@
       ],
       "steps": [
         {
-          "action": "Enable the 60% charge limit in Settings > Operations, connect USB power and return Home. In the AirGradient logging tool, observe the fuel gauge and charger until the gauge first reports 60%, allowing up to one hour.",
+          "action": "Enable the 50-60% charge limit in Settings > Operations, connect USB power and return Home. In the AirGradient logging tool, observe the fuel gauge and charger until the gauge first reports 60%, allowing up to one hour.",
           "expected_result": "The battery initially charges. When the gauge reaches 60%, charging becomes inactive while external power stays connected."
         },
         {
@@ -1065,8 +1065,12 @@
           "expected_result": "PM2.5 and CO2 readings continue updating. There is no reboot and the charger does not repeatedly switch on and off near the limit."
         },
         {
-          "action": "Disable the charge limit without unplugging USB. Return Home and observe the charger for up to one minute.",
-          "expected_result": "Battery charging resumes and the charging indicator returns. PM2.5 and CO2 readings continue updating."
+          "action": "Unplug USB and let the Go reach 51%. Briefly reconnect USB and confirm charging remains paused. Then unplug it again; at 50%, reconnect USB and observe the next charge cycle.",
+          "expected_result": "The Go does not charge at 51%. At 50%, it starts charging and stops again at 60%. PM2.5 and CO2 readings continue updating."
+        },
+        {
+          "action": "Disable the charge limit without unplugging USB.",
+          "expected_result": "Normal charging resumes."
         }
       ],
       "cleanup": [

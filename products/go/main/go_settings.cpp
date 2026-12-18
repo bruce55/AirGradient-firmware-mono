@@ -678,7 +678,7 @@ void print_settings(const GoSettings &settings) {
       settings.disable_cloud ? "true" : "false", static_cast<int>(settings.configuration_control),
       settings.co2_abc_days, settings.tvoc_learning_offset, settings.nox_learning_offset,
       settings.static_ip.ip != 0 ? "set" : "dhcp", settings.onboarding_done ? "true" : "false",
-      settings.charge_limit_enabled ? "60%" : "off");
+      settings.charge_limit_enabled ? "50-60%" : "off");
   AG_LOGI(TAG,
           "** corrections | pm_alg=%d pm_scale=%.6f pm_intercept=%.6f "
           "temp_alg=%d temp_scale=%.6f temp_intercept=%.6f "

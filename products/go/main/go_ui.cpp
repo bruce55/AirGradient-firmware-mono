@@ -52,7 +52,7 @@ static constexpr uint8_t TOUCH_LED_COUNT = 3;
 static const char *const BUZZER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t BUZZER_COUNT = 2;
 
-static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "60%"};
+static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%"};
 
 static const char *const LOCAL_SERVER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t LOCAL_SERVER_COUNT = 2;
@@ -1946,7 +1946,7 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
                      _setting_log_measurements ? "On" : "Off");
       break;
     case SettingId::ChargeLimit:
-      (void)snprintf(label, sizeof(label), "Charge limit: %s",
+      (void)snprintf(label, sizeof(label), "Charge limit %s",
                      CHARGE_LIMIT_OPTIONS[_setting_charge_limit]);
       break;
     case SettingId::GpsMode: {

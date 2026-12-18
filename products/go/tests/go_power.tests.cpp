@@ -2039,7 +2039,7 @@ TEST_CASE("manual charging inhibit and temperature protection cannot override ea
   }
 }
 
-TEST_CASE("charge limit cuts off at 60%, restarts at 55% and restores full charge when off",
+TEST_CASE("charge limit cuts off at 60%, restarts at 50% and restores full charge when off",
           "[PowerService][charge_limit]") {
   invalidate_rtc_app_state_for_test();
   MockBmsDevice bms;
@@ -2065,14 +2065,14 @@ TEST_CASE("charge limit cuts off at 60%, restarts at 55% and restores full charg
   }
   {
     FORBID_CALL(bms, set_charge_enable(trompeloeil::_));
-    for (const auto value : {61, 59, 56}) {
+    for (const auto value : {61, 59, 55, 51}) {
       soc = value;
       power.poll_bms();
       CHECK(power.charge_limit_paused());
     }
   }
   SECTION("hysteresis allows topping up after real discharge") {
-    soc = 55;
+    soc = 50;
     REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
     power.poll_bms();
     CHECK_FALSE(power.charge_limit_paused());
@@ -2122,7 +2122,7 @@ TEST_CASE("charge limit retains the cutoff across sleep and rejects voltage fall
     CHECK(resumed.poll_bms().battery_percent_source == BatteryPercentSource::BatteryCharger);
     CHECK(resumed.charge_limit_paused());
   }
-  soc = 55;
+  soc = 50;
   REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
   resumed.poll_bms();
   CHECK_FALSE(resumed.charge_limit_paused());

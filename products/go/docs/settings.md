@@ -61,7 +61,7 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 
 | Field | NVS Key | Type | Default | Valid Range | Notes |
 |---|---|---|---|---|---|
-| `charge_limit_enabled` | `"chg_lim"` | `bool` | `false` | — | Settings > Operations > Charge limit. Select Off or 60%; editable only on the device. See [charge limit](power_management.md#optional-60-charge-limit). |
+| `charge_limit_enabled` | `"chg_lim"` | `bool` | `false` | — | Settings > Operations > Charge limit. Select Off or 50-60%; editable only on the device. See [charge limit](power_management.md#optional-60-charge-limit). |
 
 ### GPS and Connectivity Preferences
 
