@@ -8,6 +8,8 @@
 #include "measurement_corrections.h"
 #include "types/wifi_types.h"
 
+inline constexpr int DISCHARGE_HOURS[] = {1, 6, 12, 24, 48, 72};
+
 struct GoSettings {
   // --- Measurement intervals ---
   // Numeric seconds retain the existing NVS keys across migration.
@@ -26,6 +28,9 @@ struct GoSettings {
   // --- Device behavior ---
   bool log_measurements = false;
   bool charge_limit_enabled = false;
+  int charge_target = 60; // Upper bound. Legacy chg_lim=true used 50-60.
+  bool auto_discharge = false;
+  int discharge_hours = 24;
   bool wifi_enabled = false;
   int auto_lock_seconds = 10; // 0 = auto-lock disabled
 

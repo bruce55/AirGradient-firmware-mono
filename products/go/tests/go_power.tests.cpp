@@ -24,6 +24,7 @@
  */
 
 #include <catch2/catch_approx.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <trompeloeil.hpp>
 #include <trompeloeil/mock.hpp>
@@ -2427,6 +2428,76 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
                       _1.watchdog_expired = watchdog_expired)
       .RETURN(true);
 
+  SECTION("all six ranges hold the latch throughout the band") {
+    const auto target = GENERATE(30, 40, 50, 60, 70, 80);
+    power.set_charge_limit_enabled(true, target);
+    soc = target;
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+    CHECK(power.charge_limit_paused());
+    soc = target - 9;
+    power.poll_bms();
+    CHECK(power.charge_limit_paused());
+    soc = target - 10;
+    REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+    power.poll_bms();
+    CHECK_FALSE(power.charge_limit_paused());
+  }
+  SECTION("automatic start requires continuous USB and a fresh safe poll") {
+    power.set_charge_limit_enabled(true, 30, true, 1);
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+    BmsStatus status{};
+    auto wait_hour = [&] {
+      for (int i = 0; i < 119; ++i) {
+        now += 30000;
+        power.poll_status(status);
+      }
+      CHECK(power.auto_minutes() == 1);
+      CHECK(power.decide_sleep({}, LockState::Locked, TrackingState::Idle, 0).type ==
+            PowerService::SleepType::None);
+      power.poll_bms();
+      REQUIRE_FALSE(power.sink_active());
+      now += 30000;
+    };
+    wait_hour();
+    source = BmsPowerSource::None;
+    power.poll_status(status);
+    source = BmsPowerSource::UsbDcp;
+    power.poll_status(status);
+    CHECK(power.auto_minutes() == 60);
+    wait_hour();
+    flags_ok = false;
+    power.poll_bms();
+    CHECK_FALSE(power.sink_active());
+    flags_ok = true;
+    REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
+    power.poll_bms();
+    REQUIRE(power.sink_active());
+    REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+    SECTION("explicit stop blocks automatic renewal") { REQUIRE(power.stop_discharge_to_limit()); }
+    SECTION("target stops the sink") {
+      soc = 30;
+      power.poll_bms();
+      soc = 35;
+    }
+    SECTION("disabling automation clears the lease") {
+      power.set_charge_limit_enabled(true, 30, false, 1);
+    }
+    SECTION("changing range stops the sink") { power.set_charge_limit_enabled(true, 40, true, 1); }
+    power.poll_bms();
+    CHECK_FALSE(power.sink_active());
+    CHECK(power.auto_blocked());
+  }
+  SECTION("lost observation time cannot be counted toward a delay") {
+    power.set_charge_limit_enabled(true, 60, true, 24);
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+    now += 86400000;
+    power.poll_bms();
+    CHECK(power.auto_minutes() == 1440);
+    CHECK_FALSE(power.sink_active());
+  }
   SECTION("plugging in with the limit on never starts discharge") {
     FORBID_CALL(bms, set_battery_discharge_lease(trompeloeil::_));
     power.poll_bms();
@@ -2456,6 +2527,40 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     {
       REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
       now += PowerService::CHARGE_CHECK_INTERVAL_MS;
+      power.poll_bms();
+    }
+    SECTION("full charge takes precedence only after verified sink clear") {
+      trompeloeil::sequence writes;
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).IN_SEQUENCE(writes).RETURN(true);
+      REQUIRE_CALL(bms, set_charge_enable(true)).IN_SEQUENCE(writes).RETURN(true);
+      REQUIRE(power.set_charge_full(true));
+      CHECK_FALSE(power.start_discharge_to_limit());
+      CHECK(power.charge_full());
+      REQUIRE_CALL(bms, set_charge_enable(false)).IN_SEQUENCE(writes).RETURN(true);
+      SECTION("cancel") {
+        REQUIRE(power.set_charge_full(false));
+        CHECK(power.auto_blocked());
+      }
+      SECTION("unplug") {
+        source = BmsPowerSource::None;
+        BmsStatus status{};
+        power.poll_status(status);
+        CHECK_FALSE(power.auto_blocked());
+      }
+      CHECK_FALSE(power.charge_full());
+      CHECK(power.charge_limit_paused());
+    }
+    SECTION("failed sink clear forbids full charging") {
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).TIMES(2).RETURN(false);
+      CHECK_FALSE(power.set_charge_full(true));
+      CHECK_FALSE(power.charge_full());
+      CHECK_FALSE(power.stop_discharge_to_limit());
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      power.poll_bms();
+    }
+    SECTION("missing fuel-gauge current stops the lease") {
+      ALLOW_CALL(fg, read_average_current_ma(trompeloeil::_)).RETURN(false);
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
     }
     SECTION("60% stops and leaves the 50-60% charge inhibit armed") {
@@ -2498,6 +2603,11 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     }
     SECTION("a charger watchdog expiry never restarts discharge") {
       watchdog_expired = true;
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      power.poll_bms();
+    }
+    SECTION("a stalled task cannot renew an expired lease even if the fault flag was lost") {
+      now += 50000;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
     }

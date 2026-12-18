@@ -28,7 +28,7 @@ For AGo, the power service also manages:
   `ShipModeRequest::UnderTemperature` or `ShipModeRequest::OverTemperature`.
   An invalid NTC reading disables charging only and does not request shutdown
 - **Charge completion:** by default, the charger terminates and recharges
-  autonomously on V1 and V2. The optional [60% charge limit](#optional-60-charge-limit)
+  autonomously on V1 and V2. The optional [charge limit](#optional-charge-limit)
   can pause battery charging earlier; fuel-gauge FC is not a charge inhibit
 - **BMS watchdog wrapper:** `set_watchdog_timeout_ms()` forwards to the
   HAL without adding policy
@@ -266,45 +266,54 @@ watchdog, brownout, and other non-deep-sleep resets reload its invalid
 initializer and begin a new session. Uptime is not part of `RtcAppState`, and
 `PowerService` does not update it during sleep entry.
 
-## Optional 60% Charge Limit
+## Optional Charge Limit
 
-On-device **Settings > Operations > Charge limit** selects **Off** (default)
-or **50-60%**. A successful save takes effect immediately. When enabled, charging
-stops when the fuel gauge reports at least 60% and resumes at 50% or below.
-The two thresholds avoid frequent toggling around 60%. Switching to Off
-restores ordinary charging, subject to the temperature and factory manual
-inhibits. Factory battery calibration ignores the user limit.
+**Settings > Operations > Charge limit** defaults to **Off**. Choose a band
+from 20–30% through 70–80% in ten-point steps. Existing enabled devices
+keep 50–60%. The upper endpoint pauses charging. Charging resumes at or
+below the lower endpoint. Only a valid gauge SOC can release the inhibit.
+The latch survives deep sleep for the same band. The regular 30-second
+charge checks and temperature protections still apply. Factory learning
+ignores the user policy.
 
-The policy controls only the charger's `EN_CHG` bit. It does not change the USB
-input path, HIZ, or PMID configuration, and it does not command the battery to
-discharge when enabled on a battery already above 60%. If fuel-gauge SOC is unavailable
-or invalid, the policy pauses charging until a valid reading returns or the
-setting is turned off. The charger voltage estimate remains available for
-display, but is not used to decide when to resume charging.
+Selecting a band focuses **Discharge** in Operations. It never starts a
+load. Select **Status** for signed gauge current, charger die, battery
+NTC and gauge temperatures, and gauge SOC. Missing values show as dashes.
+The open page uses the five-second status timer for full polls and
+suppresses unchanged readings.
 
-With the limit on, charger initialization defers charging until the first
-valid fuel-gauge and temperature check. The hysteresis state survives
-deep sleep. When charging can still be active, a long locked sleep includes
-charger checks about every 30 seconds without taking extra air measurements.
-These checks also cover USB connected during sleep. Once the limit has
-paused charging at the cap, the normal measurement wake checks for a
-refill. Charge checks add some wake time when the setting is enabled.
+### Discharge
 
-### One-time Discharge to 60%
+Confirm **Discharge to** the upper endpoint for one USB connection.
+The BQ25629 FORCE_IBATDIS load draws about 30 mA with charging disabled.
+The header replaces the plug with a down arrow after register readback.
+HIZ, VINDPM and PMID configuration are unchanged. **Stop discharge**
+ends the action and blocks automatic starts until a detected disconnect.
 
-With the charge limit on and Go awake on USB, open the same menu and
-confirm **Discharge to 60%**. The BQ25629 applies an approximately 30 mA
-load on BAT while keeping charging off. The operation does not use HIZ
-or reconfigure VINDPM or PMID. Use **Cancel discharge** to stop manually.
-Reaching 60%, losing USB, invalid or unsuitable battery/charger telemetry,
-shutdown, or switching the limit off cancels the operation. It also stops
-after 60 hours and does not start automatically after reboot.
+**Auto discharge** defaults to off. Select a USB delay of 1, 6, 12, 24
+(default), 48 or 72 hours. Counting begins when external input is observed
+with automation enabled. A settings change, reboot, unknown source or
+observation gap over 35 seconds restarts the wait. Charge state changes
+alone do not reset it. Short disconnects between polls can escape detection.
+The running application stays awake on USB with automation or a full
+override enabled. A connection during deep sleep counts from detection
+after wake. Powered-off charging-only mode respects the band without
+running automation.
 
-While active, Go stays awake and renews the charger's 50-second hardware
-watchdog only after checking fresh measurements. If renewals stop, the
-charger clears the forced load and restores watchdog-reset register defaults.
-Go initialization clears the load before applying its normal charger setup.
-The 50–60% charge-limit setting remains independent of this action.
+Only a fresh safe poll can start or renew the load. Reaching the target,
+loss of power or required telemetry, thermal or charger faults, changing
+the policy, shutdown and the 60-hour timeout stop it. The 3.5 V floor can
+end discharge before a low target. Stop failures retry without renewing
+the 50-second charger watchdog. After expiry the hardware clears the sink
+and restores watchdog-reset defaults. Initialization clears the sink.
+
+### Charge to 100%
+
+Confirm in Operations while plugged in. The service clears and verifies the
+sink before bypassing the cap. Stock voltage, termination and temperature
+controls remain in force. The override blocks discharge even after full.
+Cancel, disconnect, change the range or reboot to restore the saved band.
+Canceling does not rearm automatic discharge for this connection.
 
 ## Charging-Only Light Sleep
 

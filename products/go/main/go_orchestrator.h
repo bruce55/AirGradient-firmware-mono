@@ -353,7 +353,8 @@ private:
   bool ble_idle_timeout_allowed() const;
   void reset_ble_idle_timer();
   void check_ble_idle_timeout();
-  void on_bms_timer();
+  void on_bms_timer(bool input_render_pending = false);
+  bool sync_charge_view();
   void on_bms_status_timer();
   void update_charging_feedback();
   void on_inactivity_timeout();

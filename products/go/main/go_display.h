@@ -113,6 +113,7 @@ struct BatteryStatus {
   uint8_t pct = 0xFF; // 0xFF = no data
   bool is_charging = false;
   bool is_plugged_in = false;
+  bool sink_active = false;
 };
 
 struct ConnectivityStatus {

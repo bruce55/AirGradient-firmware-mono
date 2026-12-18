@@ -267,6 +267,22 @@ GoSettings load_go_settings(ConfigStore &store) {
     settings.charge_limit_enabled = charge_limit_enabled;
   }
 
+  int value = 0;
+  if (store.get_int("chg_target", value) == ConfigStoreResult::OK && value >= 30 && value <= 80 &&
+      value % 10 == 0) {
+    settings.charge_target = value;
+  }
+  if (store.get_int("dsg_hours", value) == ConfigStoreResult::OK) {
+    for (int hours : DISCHARGE_HOURS) {
+      if (value == hours)
+        settings.discharge_hours = value;
+    }
+  }
+  bool automatic = false;
+  settings.auto_discharge = settings.charge_limit_enabled &&
+                            store.get_bool("dsg_auto", automatic) == ConfigStoreResult::OK &&
+                            automatic;
+
   bool use_fahrenheit = false;
   if (store.get_bool(KEY_USE_FAHRENHEIT, use_fahrenheit) == ConfigStoreResult::OK) {
     settings.use_fahrenheit = use_fahrenheit;
@@ -387,6 +403,8 @@ bool GoSettings::equals(const GoSettings &other) const {
          log_measurements == other.log_measurements && gps_mode == other.gps_mode &&
          wifi_enabled == other.wifi_enabled && auto_lock_seconds == other.auto_lock_seconds &&
          charge_limit_enabled == other.charge_limit_enabled &&
+         charge_target == other.charge_target && auto_discharge == other.auto_discharge &&
+         discharge_hours == other.discharge_hours &&
          back_led_brightness == other.back_led_brightness &&
          back_led_indicator == other.back_led_indicator &&
          touch_led_intensity == other.touch_led_intensity &&
@@ -405,6 +423,14 @@ bool GoSettings::equals(const GoSettings &other) const {
 }
 
 bool is_go_settings_valid(const GoSettings &settings) {
+  bool valid_delay = false;
+  for (int hours : DISCHARGE_HOURS)
+    valid_delay |= settings.discharge_hours == hours;
+  if (!valid_delay || settings.charge_target < 30 || settings.charge_target > 80 ||
+      settings.charge_target % 10 != 0 ||
+      (settings.auto_discharge && !settings.charge_limit_enabled))
+    return false;
+
   if (!is_chart_metric_valid(static_cast<int>(settings.pinned_chart))) {
     return false;
   }
@@ -483,8 +509,11 @@ bool save_go_settings(ConfigStore &store, const GoSettings &settings) {
     return false;
   }
 
-  if (store.set_bool(KEY_CHARGE_LIMIT_ENABLED, settings.charge_limit_enabled) !=
-      ConfigStoreResult::OK) {
+  if (store.set_int("chg_target", settings.charge_target) != ConfigStoreResult::OK ||
+      store.set_int("dsg_hours", settings.discharge_hours) != ConfigStoreResult::OK ||
+      store.set_bool("dsg_auto", settings.auto_discharge) != ConfigStoreResult::OK ||
+      store.set_bool(KEY_CHARGE_LIMIT_ENABLED, settings.charge_limit_enabled) !=
+          ConfigStoreResult::OK) {
     return false;
   }
 
@@ -668,7 +697,7 @@ void print_settings(const GoSettings &settings) {
       "led: back=%d indicator=%d touch=%d | buzzer=%s | "
       "local_server=%s disable_cloud=%s config_control=%d co2_abc_days=%d "
       "tvoc_learning_offset=%d nox_learning_offset=%d static_ip=%s "
-      "onboarding_done=%s charge_limit=%s **",
+      "onboarding_done=%s charge_limit=%d **",
       settings.tracking_interval_seconds, settings.idle_interval_seconds, settings.gps_mode,
       settings.wifi_enabled, settings.auto_lock_seconds, static_cast<int>(settings.pinned_chart),
       settings.use_fahrenheit ? "true" : "false", settings.use_feet ? "true" : "false",
@@ -678,7 +707,7 @@ void print_settings(const GoSettings &settings) {
       settings.disable_cloud ? "true" : "false", static_cast<int>(settings.configuration_control),
       settings.co2_abc_days, settings.tvoc_learning_offset, settings.nox_learning_offset,
       settings.static_ip.ip != 0 ? "set" : "dhcp", settings.onboarding_done ? "true" : "false",
-      settings.charge_limit_enabled ? "50-60%" : "off");
+      settings.charge_limit_enabled ? settings.charge_target : 0);
   AG_LOGI(TAG,
           "** corrections | pm_alg=%d pm_scale=%.6f pm_intercept=%.6f "
           "temp_alg=%d temp_scale=%.6f temp_intercept=%.6f "

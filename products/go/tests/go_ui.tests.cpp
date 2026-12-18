@@ -90,7 +90,7 @@ static UIActionResult double_press(UIManager &ui) {
 /// Select a visible row by label prefix without depending on its position.
 static void select_row(UIManager &ui, const std::string &prefix,
                        const BuildContext &ctx = make_default_ctx()) {
-  for (uint8_t step = 0; step < MAX_LIST_ROWS; ++step) {
+  for (uint8_t step = 0; step < MAX_LIST_ROWS + 2; ++step) {
     const auto values = ui.build_values(ctx);
     REQUIRE(values.list.selected_row < values.list.row_count);
     if (std::string(values.list.rows[values.list.selected_row].text).rfind(prefix, 0) == 0)
@@ -277,7 +277,7 @@ TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav]
       {"Operations", "GPS:", "Always Off", Screen::Operations},
       {"Operations", "Buzzer:", "On", Screen::Operations},
       {"Operations", "Log Measurement", "On", Screen::Operations},
-      {"Operations", "Charge limit", "50-60%", Screen::Operations},
+
       {"Display & Touch", "PM Display:", "USAQI", Screen::DisplayTouch},
       {"Operations", "Auto Lock:", "60 Seconds", Screen::Operations},
 
@@ -326,30 +326,76 @@ TEST_CASE("UIManager: charge limit can be enabled and turned off in Operations",
   CHECK_FALSE(settings.charge_limit_enabled);
 }
 
-TEST_CASE("UIManager: discharge is a confirmed action without changing the saved charge limit",
-          "[UIManager][settings][charge_limit]") {
+TEST_CASE("Operations battery menus retain focus and use live status",
+          "[UIManager][charge_limit]") {
   UIManager ui(DEFAULT_UI_CONFIG);
   GoSettings settings{};
   go_to_group(ui, "Operations");
+  open_row(ui, "Discharge");
+  check_rows(ui, {"Exit", "Back", "Status Limit off", "Auto discharge Off", "USB delay 24h",
+                  "Set charge limit"});
+  CHECK(open_row(ui, "Auto discharge").action == UIAction::None);
+  double_press(ui);
   open_row(ui, "Charge limit Off");
-  check_rows(ui, {"Exit", "Back", "Off", "50-60%"});
-  open_row(ui, "50-60%");
-  open_row(ui, "Charge limit 50-60%");
-  CHECK(open_row(ui, "Discharge to 60%").action == UIAction::None);
-  CHECK(ui.current_screen() == Screen::Confirm);
-  CHECK(open_row(ui, "No").action == UIAction::None);
-  CHECK(ui.current_screen() == Screen::Operations);
-  open_row(ui, "Charge limit 50-60%");
-  open_row(ui, "Discharge to 60%");
+  check_rows(ui,
+             {"Exit", "Back", "Off", "20-30%", "30-40%", "40-50%", "50-60%", "60-70%", "70-80%"});
+  REQUIRE(open_row(ui, "20-30%").action == UIAction::SettingsChanged);
+  REQUIRE(ui.current_screen() == Screen::Operations);
+  press(ui, InputSource::TouchEnter);
+  check_rows(ui, {"Exit", "Back", "Status Need USB", "Auto discharge Off", "USB delay 24h",
+                  "Discharge to 30%"});
+  CHECK(open_row(ui, "Discharge to").action == UIAction::None);
+  CHECK(ui.current_screen() == Screen::SettingsChoice);
+  CHECK(open_row(ui, "Auto discharge").action == UIAction::SettingsChanged);
+  open_row(ui, "USB delay");
+  REQUIRE(open_row(ui, "6 hours").action == UIAction::SettingsChanged);
+  ui.apply_to_settings(settings);
+  CHECK(settings.charge_target == 30);
+  CHECK(settings.discharge_hours == 6);
+  CHECK(settings.auto_discharge);
+  ChargeView view{};
+  view.usb = view.ready = true;
+  view.minutes = 360;
+  view.current = -31;
+  view.soc = 65;
+  CHECK(ui.sync_charge(view));
+  CHECK_FALSE(ui.sync_charge(view));
+  open_row(ui, "Status Wait 6:00");
+  REQUIRE(ui.showing_battery_details());
+  auto values = ui.build_values(make_default_ctx());
+  CHECK(std::string(values.list.rows[3].text) == "FG -31 mA");
+  CHECK(std::string(values.list.rows[9].text) == "Limit 20-30%");
+  view.capped = true;
+  REQUIRE(ui.sync_charge(view));
+  values = ui.build_values(make_default_ctx());
+  CHECK(std::string(values.list.rows[8].text) == "Limit paused");
+  view.current.reset();
+  CHECK(ui.sync_charge(view));
+  values = ui.build_values(make_default_ctx());
+  CHECK(std::string(values.list.rows[3].text) == "FG --");
+  double_press(ui);
+  CHECK_FALSE(ui.showing_battery_details());
+  open_row(ui, "Discharge to 30%");
+  REQUIRE(ui.current_screen() == Screen::Confirm);
+  open_row(ui, "No");
+  open_row(ui, "Discharge to 30%");
   CHECK(open_row(ui, "Yes").action == UIAction::StartDischargeToLimit);
-  ui.apply_to_settings(settings);
-  CHECK(settings.charge_limit_enabled);
-
-  go_to_group(ui, "Operations");
-  open_row(ui, "Charge limit 50-60%");
-  CHECK(open_row(ui, "Cancel discharge").action == UIAction::StopDischargeToLimit);
-  ui.apply_to_settings(settings);
-  CHECK(settings.charge_limit_enabled);
+  view.active = true;
+  REQUIRE(ui.sync_charge(view));
+  CHECK(open_row(ui, "Stop discharge").action == UIAction::StopDischargeToLimit);
+  double_press(ui);
+  REQUIRE(ui.current_screen() == Screen::Operations);
+  open_row(ui, "Charge to 100%");
+  REQUIRE(ui.current_screen() == Screen::Confirm);
+  CHECK(open_row(ui, "Yes").action == UIAction::ChargeFull);
+  view.active = false;
+  view.override_on = view.full = true;
+  REQUIRE(ui.sync_charge(view));
+  CHECK(open_row(ui, "Full / Cancel").action == UIAction::CancelFull);
+  auto ctx = make_default_ctx();
+  CHECK_FALSE(ui.build_values(ctx).header.battery.sink_active);
+  ctx.battery.sink_active = true;
+  CHECK(ui.build_values(ctx).header.battery.sink_active);
 }
 
 TEST_CASE("UIManager: Play Melody belongs to Hardware Test", "[UIManager][hwtest][melody]") {
@@ -528,7 +574,7 @@ TEST_CASE("UIManager: grouped menus wrap and return to their parent",
   };
   const MenuCase cases[] = {
       {nullptr, Screen::Settings, "Operations", "Clear Data", 9},
-      {"Operations", Screen::Operations, "Idle int.", "Charge limit Off", 10},
+      {"Operations", Screen::Operations, "Idle int.", "Charge to 100%", 10},
       {"Wi-Fi", Screen::WifiSettings, "Wi-Fi: Off", "Home Assistant: Off", 4},
       {"Display & Touch", Screen::DisplayTouch, "Pinned Chart", "Touch LED: Off", 9},
       {"Hardware Test", Screen::HardwareTest, "Peripheral Test", "Play Melody", 7},

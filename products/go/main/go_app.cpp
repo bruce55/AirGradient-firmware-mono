@@ -340,8 +340,9 @@ void GoApp::run_charging_only(const BmsStatus &initial_status) {
   _board.init_fuel_gauge();
   auto &power = _board.power();
   power.set_pm_power(false);
-  const bool limit_enabled = _board.load_settings().charge_limit_enabled;
-  power.set_charge_limit_enabled(limit_enabled);
+  const auto settings = _board.load_settings();
+  const bool limit_enabled = settings.charge_limit_enabled;
+  power.configure_charge(settings, /*allow_auto=*/false);
   BmsStatus boot_status = initial_status;
   if (limit_enabled) {
     power.poll_bms();
@@ -486,11 +487,14 @@ bool GoApp::run_charge_check_wake(uint64_t sensor_deadline_ms, bool &wake_for_bu
   _board.release_gpio_holds();
 
   auto &power = _board.power();
-  power.set_charge_limit_enabled(true);
+  const auto settings = _board.load_settings();
+  power.configure_charge(settings);
   const auto snapshot = power.poll_bms();
   const uint64_t now_ms = RTOS::get_retained_time_ms();
   // Let the normal path handle a button press, due sample, or shutdown warning.
-  if (button_pressed || snapshot.ship_mode_request != ShipModeRequest::None ||
+  if ((settings.auto_discharge &&
+       bms_power_source_has_external_input(snapshot.charger_status.power_source)) ||
+      button_pressed || snapshot.ship_mode_request != ShipModeRequest::None ||
       now_ms >= sensor_deadline_ms) {
     _board.remove_button_isr(PIN_BUTTON_POWER);
     wake_for_button = button_pressed;
@@ -591,7 +595,7 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
     AG_LOGW(TAG, "fast-path continuing without BMS");
   }
   _board.release_gpio_holds();
-  _board.power().set_charge_limit_enabled(settings.charge_limit_enabled);
+  _board.power().configure_charge(settings);
   FastPathWifiScan wifi_scan;
   if (settings.wifi_enabled && !button_pressed && _board.wifi_manager().has_saved_networks()) {
     wifi_scan.manager = &_board.wifi_manager();

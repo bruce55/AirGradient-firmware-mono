@@ -1644,7 +1644,8 @@ void DisplayService::_render_frame(const DisplayValues &v) {
 }
 
 bool DisplayService::_is_header_changed(const DisplayHeader &a, const DisplayHeader &b) const {
-  return a.battery.pct != b.battery.pct || a.battery.is_charging != b.battery.is_charging ||
+  return a.battery.sink_active != b.battery.sink_active || a.battery.pct != b.battery.pct ||
+         a.battery.is_charging != b.battery.is_charging ||
          a.battery.is_plugged_in != b.battery.is_plugged_in || a.locked != b.locked ||
          a.connectivity.ble_enabled != b.connectivity.ble_enabled ||
          a.connectivity.ble_connected != b.connectivity.ble_connected ||
@@ -1734,7 +1735,8 @@ void DisplayService::_draw_status_bar(const DisplayHeader &header) {
   const int battery_offset = u8g2_GetXOffsetGlyph(&_u8g2, battery);
   const int battery_width = _u8g2.font_decode.glyph_width;
   const int plug_offset = u8g2_GetXOffsetGlyph(&_u8g2, PLUG_GLYPH);
-  const int plug_width = plug_visible ? _u8g2.font_decode.glyph_width : 0;
+  const bool arrow = plug_visible && header.battery.sink_active;
+  const int plug_width = arrow ? 7 : (plug_visible ? _u8g2.font_decode.glyph_width : 0);
   const auto layout = go_display_geometry::status_right_layout(SCREEN_W, battery_width, plug_width,
                                                                STATUS_ICON_GAP, TRACKING_RADIUS);
 
@@ -1756,7 +1758,12 @@ void DisplayService::_draw_status_bar(const DisplayHeader &header) {
   }
 
   if (battery_visible) {
-    if (plug_visible) {
+    if (arrow) {
+      const int x = layout.plug_left + 3;
+      u8g2_DrawVLine(&_u8g2, x, ELLIPSE_CY - 4, 9);
+      u8g2_DrawLine(&_u8g2, x - 3, ELLIPSE_CY + 1, x, ELLIPSE_CY + 4);
+      u8g2_DrawLine(&_u8g2, x + 3, ELLIPSE_CY + 1, x, ELLIPSE_CY + 4);
+    } else if (plug_visible) {
       u8g2_DrawGlyph(&_u8g2, layout.plug_left - plug_offset, STATUS_BASELINE_Y + 1, PLUG_GLYPH);
     }
     u8g2_DrawGlyph(&_u8g2, layout.battery_left - battery_offset, STATUS_BASELINE_Y, battery);

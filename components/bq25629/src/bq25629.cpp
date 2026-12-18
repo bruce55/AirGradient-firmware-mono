@@ -377,7 +377,15 @@ esp_err_t BQ25629::set_battery_discharge_lease(bool enable) {
   constexpr uint8_t mask =
       BIT_MASK::FORCE_IBATDIS | BIT_MASK::EN_CHG | BIT_MASK::WATCHDOG_MASK | BIT_MASK::WD_RST;
   constexpr uint8_t active = BIT_MASK::FORCE_IBATDIS | BIT_MASK::WATCHDOG_50S | BIT_MASK::WD_RST;
-  return modify_register(BQ25629_REG::CHARGER_CONTROL_0, mask, enable ? active : 0);
+  const auto reg = BQ25629_REG::CHARGER_CONTROL_0;
+  esp_err_t err = modify_register(reg, mask, enable ? active : 0);
+  if (err != ESP_OK) return err;
+  uint8_t actual = 0;
+  err = read_register(reg, actual);
+  if (err != ESP_OK) return err;
+  // WD_RST self-clears. Verify both sink and charge interlock before publishing state.
+  constexpr uint8_t stable = mask & ~BIT_MASK::WD_RST;
+  return (actual & stable) == (enable ? (active & stable) : 0) ? ESP_OK : ESP_ERR_INVALID_STATE;
 }
 
 esp_err_t BQ25629::enable_otg(bool enable) {

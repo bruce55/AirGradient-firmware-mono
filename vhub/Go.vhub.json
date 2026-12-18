@@ -1096,7 +1096,7 @@
       ],
       "steps": [
         {
-          "action": "Confirm Discharge to 60% in the Charge limit menu. Watch fuel gauge current, PMID voltage and PM2.5 readings for at least two full BMS polls.",
+          "action": "Open Operations > Discharge and confirm Discharge to 60%. Check the down arrow and Status page. Watch fuel gauge current, PMID voltage and PM2.5 readings for at least two full BMS polls.",
           "expected_result": "The gauge indicates net discharge, PMID stays near its USB-powered baseline, and PM2.5 continues updating."
         },
         {
@@ -1109,7 +1109,7 @@
         }
       ],
       "cleanup": [
-        "Select Cancel discharge if the operation is still active.",
+        "Select Stop discharge if the operation is still active.",
         "Restore the original charge limit setting."
       ],
       "references": [

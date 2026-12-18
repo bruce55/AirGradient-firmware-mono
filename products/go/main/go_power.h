@@ -223,7 +223,18 @@ public:
 
   /// Select the user charge policy. The next full poll reconciles it with
   /// fresh SOC and temperature. Leave off on the factory-learning path.
-  void set_charge_limit_enabled(bool enabled);
+  void set_charge_limit_enabled(bool enabled, int target = 60, bool automatic = false,
+                                int hours = 24);
+  void configure_charge(const GoSettings &s, bool allow_auto = true) {
+    set_charge_limit_enabled(s.charge_limit_enabled, s.charge_target,
+                             allow_auto && s.auto_discharge, s.discharge_hours);
+  }
+  bool set_charge_full(bool enable);
+  bool charge_full() const { return _full; }
+  bool sink_active() const { return _discharge_state == DischargeState::Active; }
+  bool discharge_ready() const { return _eligible && !_full; }
+  bool auto_blocked() const { return _blocked; }
+  uint32_t auto_minutes() const { return _remaining_ms / 60000 + (_remaining_ms % 60000 != 0); }
 
   /// True while the cap is holding charging off or waiting for a valid SOC.
   bool charge_limit_paused() const;
@@ -446,8 +457,7 @@ public:
   static constexpr int EDV_SHIP_DEBOUNCE_SAMPLES = 3;
 
   // --- User charge limit ---
-  static constexpr uint8_t CHARGE_STOP_PERCENT = 60;
-  static constexpr uint8_t CHARGE_RESUME_PERCENT = 50;
+  static constexpr int CHARGE_BAND = 10;
   static constexpr uint32_t CHARGE_CHECK_INTERVAL_MS = 30000;
 
   // --- Battery temperature thresholds ---
@@ -484,12 +494,25 @@ private:
   /// Explicit inhibit used by the learning workflow; survives thermal recovery.
   bool _manual_charge_disabled = false;
   bool _charge_limit_enabled = false;
+  int _target = 60;
+  bool _auto = false;
+  bool _blocked = false;
+  bool _full = false;
+  bool _eligible = false;
+  bool _usb = false;
+  uint64_t _delay_ms = 0;
+  uint64_t _remaining_ms = 0;
+  std::optional<uint64_t> _since;
+  uint64_t _last_usb_ms = 0;
+  void observe_usb(BmsPowerSource source);
   bool _charge_limit_soc_valid = false;
   bool _charge_limit_latched = false;
 
   enum class DischargeState { Idle, Starting, Active, Stopping };
   DischargeState _discharge_state = DischargeState::Idle;
   uint64_t _discharge_started_ms = 0;
+  uint64_t _last_lease_ms = 0;
+  static constexpr uint64_t LEASE_MS = 50000;
   bool discharge_conditions_ok(const PowerSnapshot &snapshot) const;
   void update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok);
 

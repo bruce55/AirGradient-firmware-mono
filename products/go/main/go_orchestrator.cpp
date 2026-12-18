@@ -339,7 +339,7 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _sensors.rebase(handoff.measurement_started_ms);
   }
 
-  _svc.power_service.set_charge_limit_enabled(_settings.charge_limit_enabled);
+  _svc.power_service.configure_charge(_settings);
   _latest_power =
       _svc.power_service.poll_bms(_first_measurement_done && !_raw_measures.pm_a.is_pm_25_valid());
   if (_latest_power.ship_mode_request == ShipModeRequest::OverTemperature ||
@@ -421,7 +421,7 @@ void Orchestrator::run() {
 bool Orchestrator::auto_lock_allowed() const {
   return _lock_state == LockState::Unlocked && _settings.auto_lock_seconds > 0 &&
          !_setup_session_active && !_svc.ui_manager.is_focus_screen() &&
-         !_svc.ui_manager.is_hardware_test_screen() &&
+         !_svc.ui_manager.is_hardware_test_screen() && !_svc.ui_manager.showing_battery_details() &&
          _svc.ui_manager.current_screen() != Screen::TrackingStatus;
 }
 
@@ -710,8 +710,9 @@ void Orchestrator::check_timers() {
   }
 }
 
-void Orchestrator::on_bms_timer() {
+void Orchestrator::on_bms_timer(bool input_render_pending) {
   log_heap(TAG, "bms.timer:tick");
+  const bool was_active = _svc.power_service.sink_active();
   const bool was_charging = is_bms_charging(_latest_power.charging_status);
   const BmsPowerSource previous_power_source = _latest_power.charger_status.power_source;
   _latest_power =
@@ -729,7 +730,10 @@ void Orchestrator::on_bms_timer() {
     _svc.ble_service.update_battery(_latest_power);
   }
 
-  if (was_charging != is_bms_charging(_latest_power.charging_status) ||
+  if (sync_charge_view() && !input_render_pending)
+    update_display(true);
+  if (was_active != _svc.power_service.sink_active() ||
+      was_charging != is_bms_charging(_latest_power.charging_status) ||
       previous_power_source != _latest_power.charger_status.power_source) {
     // Full polling already checks PMID health. Publish the edge before a later
     // fast status poll compares against this updated snapshot.
@@ -742,17 +746,29 @@ void Orchestrator::on_bms_timer() {
 }
 
 void Orchestrator::on_bms_status_timer() {
+  if (_svc.ui_manager.showing_battery_details()) {
+    on_bms_timer();
+    return;
+  }
+  const bool was_active = _svc.power_service.sink_active();
   BmsStatus status{};
   if (_svc.power_service.poll_status(status)) {
     bool was_charging = is_bms_charging(_latest_power.charging_status);
     const BmsPowerSource previous_power_source = _latest_power.charger_status.power_source;
+    if (_settings.charge_limit_enabled &&
+        !bms_power_source_has_external_input(previous_power_source) &&
+        bms_power_source_has_external_input(status.power_source)) {
+      on_bms_timer();
+      return;
+    }
     _latest_power.charging_status = status.charging_state;
     _latest_power.charger_status = status;
     if (_svc.ble_service.is_initialized()) {
       _svc.ble_service.update_battery(_latest_power);
     }
     bool now_charging = is_bms_charging(status.charging_state);
-    if (was_charging != now_charging || previous_power_source != status.power_source) {
+    if (was_active != _svc.power_service.sink_active() || was_charging != now_charging ||
+        previous_power_source != status.power_source) {
       AG_LOGI(
           TAG, "charger status changed: charge=%s -> %s source=%s -> %s",
           was_charging ? "charging" : "not charging", now_charging ? "charging" : "not charging",
@@ -763,8 +779,14 @@ void Orchestrator::on_bms_status_timer() {
 
       update_charging_feedback();
     }
+  } else if (was_active || _settings.charge_limit_enabled) {
+    _latest_power.charger_status = {};
+    _latest_power.charging_status = BmsChargingState::Unknown;
+    if (was_active)
+      request_background_display_update(true);
   }
-
+  if (sync_charge_view())
+    update_display(true);
   _last_bms_status_poll_ms = static_cast<uint32_t>(RTOS::get_time_ms());
 }
 
@@ -1543,7 +1565,13 @@ void Orchestrator::on_input(const InputEventData &input) {
 
   // Unlocked: forward to UI Manager
   const Screen screen_before = _svc.ui_manager.current_screen();
+  const bool was_details = _svc.ui_manager.showing_battery_details();
   UIActionResult result = _svc.ui_manager.handle_input(input.source, input.type);
+  if (!was_details && _svc.ui_manager.showing_battery_details()) {
+    on_bms_timer(true);
+    if (_shutting_down)
+      return;
+  }
 
   switch (result.action) {
   case UIAction::StartTracking:
@@ -1574,10 +1602,19 @@ void Orchestrator::on_input(const InputEventData &input) {
   case UIAction::StartDischargeToLimit:
     if (_svc.power_service.start_discharge_to_limit()) {
       _last_bms_poll_ms = static_cast<uint32_t>(RTOS::get_time_ms());
-      _svc.ui_manager.show_snackbar("Discharging to 60%");
+      _svc.ui_manager.show_snackbar("Discharging");
     } else {
       _svc.ui_manager.show_snackbar("Cannot discharge");
     }
+    break;
+  case UIAction::ChargeFull:
+  case UIAction::CancelFull:
+    if (!_svc.power_service.set_charge_full(result.action == UIAction::ChargeFull)) {
+      _svc.ui_manager.show_snackbar("Check USB / battery");
+    }
+    on_bms_timer(true);
+    if (_shutting_down)
+      return;
     break;
   case UIAction::StopDischargeToLimit:
     _svc.ui_manager.show_snackbar(
@@ -2303,8 +2340,11 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   // Rendering reads UI-owned display preferences.
   _svc.ui_manager.sync_settings(_settings);
 
-  if (previous_settings.charge_limit_enabled != _settings.charge_limit_enabled) {
-    _svc.power_service.set_charge_limit_enabled(_settings.charge_limit_enabled);
+  if (previous_settings.charge_limit_enabled != _settings.charge_limit_enabled ||
+      previous_settings.charge_target != _settings.charge_target ||
+      previous_settings.auto_discharge != _settings.auto_discharge ||
+      previous_settings.discharge_hours != _settings.discharge_hours) {
+    _svc.power_service.configure_charge(_settings);
     on_bms_timer(); // Reconcile the persisted change with a fresh SOC/temperature.
     if (_shutting_down) {
       return;
@@ -3631,7 +3671,35 @@ void Orchestrator::exit_ota(const char *snackbar) {
 // Display
 // ---------------------------------------------------------------------------
 
+bool Orchestrator::sync_charge_view() {
+  const auto &s = _latest_power;
+  const auto &p = _svc.power_service;
+  ChargeView view{};
+  view.usb = bms_power_source_has_external_input(s.charger_status.power_source);
+  view.ready = p.discharge_ready();
+  view.active = p.sink_active();
+  view.stopping = p.discharge_to_limit_pending() && !view.active;
+  view.blocked = p.auto_blocked();
+  view.override_on = p.charge_full();
+  view.capped = p.charge_limit_paused() && s.fg_soc_percent <= 100;
+  view.full = s.charging_status == BmsChargingState::ChargeTerminationDone;
+  view.charging = is_bms_charging(s.charging_status);
+  view.minutes = p.auto_minutes();
+  if (s.fg_soc_percent <= 100)
+    view.soc = s.fg_soc_percent;
+  if (s.fg_current_ma != BmsInvalid::CURRENT_MA)
+    view.current = s.fg_current_ma;
+  if (s.telemetry.is_battery_temperature_valid())
+    view.pack = s.telemetry.battery_temperature_c;
+  if (s.telemetry.die_temperature_c != BmsInvalid::TEMPERATURE_C)
+    view.die = s.telemetry.die_temperature_c;
+  if (s.fg_internal_temperature_c > BmsInvalid::FG_TEMP_C && s.fg_internal_temperature_c < 200)
+    view.gauge = static_cast<int>(roundf(s.fg_internal_temperature_c));
+  return _svc.ui_manager.sync_charge(view);
+}
+
 void Orchestrator::sync_ui_runtime() {
+  sync_charge_view();
   const auto policy = runtime_policy();
   _svc.ui_manager.sync_tracking_state(policy.tracking);
   _svc.ui_manager.sync_measurement_interval(policy.interval_seconds());
@@ -3720,7 +3788,8 @@ BuildContext Orchestrator::build_context() const {
     battery_pct = static_cast<uint8_t>(_latest_power.battery_percentage);
   }
 
-  bool is_charging = is_bms_charging(_latest_power.charging_status);
+  const bool sink = _svc.power_service.sink_active();
+  bool is_charging = !sink && is_bms_charging(_latest_power.charging_status);
 
   const uint32_t now_ms = static_cast<uint32_t>(RTOS::get_time_ms());
   const bool gps_ttff_fixed = (_gps_ttff_ms != GPS_TTFF_PENDING);
@@ -3740,6 +3809,7 @@ BuildContext Orchestrator::build_context() const {
               .is_charging = is_charging,
               .is_plugged_in =
                   bms_power_source_has_external_input(_latest_power.charger_status.power_source),
+              .sink_active = sink,
           },
       .connectivity =
           {

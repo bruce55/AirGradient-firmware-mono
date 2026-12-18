@@ -689,7 +689,7 @@ PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &
 
 void PowerService::set_bms(BmsDevice *bms, bool /*charge_enabled*/) { _bms = bms; }
 
-void PowerService::set_charge_limit_enabled(bool enabled) {
+void PowerService::set_charge_limit_enabled(bool enabled, int, bool, int) {
   test_spy::charge_limit_enabled = enabled;
 }
 
@@ -1146,7 +1146,7 @@ void Orchestrator::save_tag(uint8_t /*tag_index*/, const char * /*tag_label*/) {
 void Orchestrator::shutdown(ShipModeRequest /*reason*/) {}
 uint32_t Orchestrator::compute_queue_timeout_ms() const { return UINT32_MAX; }
 void Orchestrator::check_timers() {}
-void Orchestrator::on_bms_timer() {}
+void Orchestrator::on_bms_timer(bool) {}
 void Orchestrator::on_bms_status_timer() {}
 void Orchestrator::on_inactivity_timeout() {}
 void Orchestrator::reschedule_sensor_timer(const GoSettings & /*previous_settings*/) {}

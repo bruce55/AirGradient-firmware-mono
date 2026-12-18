@@ -2,6 +2,21 @@
 #define GO_UI_H
 
 #include <cstdint>
+#include <optional>
+
+struct ChargeView {
+  bool usb = false;
+  bool ready = false;
+  bool active = false;
+  bool stopping = false;
+  bool blocked = false;
+  bool override_on = false;
+  bool capped = false;
+  bool full = false;
+  bool charging = false;
+  int minutes = 0;
+  std::optional<int> soc, current, die, pack, gauge;
+};
 
 #include "go_board_capabilities.h"
 #include "go_display.h"
@@ -40,6 +55,8 @@ enum class UIAction : uint8_t {
   CalibrateCo2,
   StartDischargeToLimit,
   StopDischargeToLimit,
+  ChargeFull,
+  CancelFull,
   SaveTag,                            ///< Accompanied by UIActionResult::tag_index.
   PlayMelody,                         ///< Accompanied by UIActionResult::melody.
   ConfirmSwitchProvisioningTransport, ///< User confirmed Yes on switch-transport overlay.
@@ -236,6 +253,10 @@ public:
   /// Synchronize internal setting state from persisted GoSettings.
   /// Called by the orchestrator once after loading settings from NVS.
   void sync_settings(const GoSettings &settings);
+  bool showing_battery_details() const {
+    return _screen == Screen::SettingsChoice && _editing_setting_id == SettingId::BatteryDetails;
+  }
+  bool sync_charge(const ChargeView &view);
 
   /// Convert internal setting state back to GoSettings field values.
   /// Reverse of sync_settings().  Called by the orchestrator when a
@@ -318,6 +339,10 @@ private:
     TrackingDuration,
     LogMeasurements,
     ChargeLimit,
+    Discharge,
+    Delay,
+    BatteryDetails,
+    ChargeFull,
     GpsMode,
     Wifi,
     AutoLock,
@@ -383,7 +408,12 @@ private:
   int _setting_idle_interval_seconds = IDLE_INTERVAL_SECONDS_DEFAULT;
   uint8_t _setting_gps_mode = 1; // 1="On When Tracking"
   bool _setting_log_measurements = false;
-  bool _setting_charge_limit = false;
+  uint8_t _setting_charge_limit = 0;
+  int _target = 60;
+  bool _automatic = false;
+  uint8_t _delay_index = 3;
+  ChargeView _charge;
+  void charge_summary(char *label, size_t size) const;
   bool _setting_wifi = false;
   uint8_t _setting_auto_lock = 1;           // 1="10 Seconds"
   uint8_t _setting_back_led_brightness = 0; // 0="Off"

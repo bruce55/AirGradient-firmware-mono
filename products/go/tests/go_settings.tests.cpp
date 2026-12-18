@@ -153,7 +153,7 @@ private:
   std::size_t _write_attempt_count = 0;
 };
 
-static constexpr std::size_t GO_SETTINGS_WRITE_COUNT = 36;
+static constexpr std::size_t GO_SETTINGS_WRITE_COUNT = 39;
 
 // ============================================================================
 // Defaults — load from empty store returns struct defaults
@@ -192,6 +192,25 @@ TEST_CASE("load from empty store returns struct defaults", "[settings]") {
 // ============================================================================
 // Charge limit
 // ============================================================================
+
+TEST_CASE("legacy charge setting and invalid ranges default safely", "[settings][charge_limit]") {
+  FakeConfigStore store;
+  REQUIRE(store.set_bool("chg_lim", true) == ConfigStoreResult::OK);
+  auto settings = load_go_settings(store);
+  CHECK(settings.charge_limit_enabled);
+  CHECK(settings.charge_target == 60);
+  CHECK_FALSE(settings.auto_discharge);
+  CHECK(settings.discharge_hours == 24);
+  settings.auto_discharge = true;
+  settings.charge_target = 30;
+  settings.discharge_hours = 72;
+  REQUIRE(save_go_settings(store, settings));
+  CHECK(load_go_settings(store).equals(settings));
+  REQUIRE(store.set_int("chg_target", 35) == ConfigStoreResult::OK);
+  REQUIRE(store.set_int("dsg_hours", -1) == ConfigStoreResult::OK);
+  CHECK(load_go_settings(store).charge_target == 60);
+  CHECK(load_go_settings(store).discharge_hours == 24);
+}
 
 TEST_CASE("charge limit persists independently of other fields", "[settings][charge_limit]") {
   FakeConfigStore store;

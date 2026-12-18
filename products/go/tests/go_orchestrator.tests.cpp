@@ -7483,6 +7483,44 @@ TEST_CASE("Co2CalibrationDone Failed notifies BLE with failure", "[Orchestrator]
   CHECK(test_spy::ble_last_command_success == false);
 }
 
+TEST_CASE("Discharge Status uses fresh gauge current only on the open page",
+          "[Orchestrator][charge_limit]") {
+  TestFixture f;
+  auto orch = f.make_orchestrator();
+  A::unlock(orch);
+  test_spy::reset();
+  ALLOW_CALL(f.mock_config, set_int(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_bool(trompeloeil::_, trompeloeil::_)).RETURN(ConfigStoreResult::OK);
+  ALLOW_CALL(f.mock_config, set_string(trompeloeil::_, trompeloeil::_))
+      .RETURN(ConfigStoreResult::OK);
+  REQUIRE_CALL(f.mock_config, commit()).RETURN(ConfigStoreResult::OK);
+  enter_settings(f, orch);
+  open_ui_row(f, orch, "Operations");
+  open_ui_row(f, orch, "Charge limit");
+  open_ui_row(f, orch, "70-80%");
+  REQUIRE(f.ui_manager.current_screen() == Screen::Operations);
+  A::on_input(orch, {InputSource::TouchEnter, InputType::ShortPress});
+  test_spy::snapshot_to_return.fg_current_ma = -31;
+  test_spy::snapshot_to_return.telemetry.battery_current_ma = 125;
+  open_ui_row(f, orch, "Status");
+  REQUIRE(f.ui_manager.showing_battery_details());
+  auto values = f.ui_manager.build_values(A::build_context(orch));
+  CHECK(std::string(values.list.rows[3].text) == "FG -31 mA");
+  const auto before = test_spy::bms_poll_count;
+  DisplayService::spy_update_count = 0;
+  A::on_bms_status_timer(orch);
+  CHECK(test_spy::bms_poll_count == before + 1);
+  CHECK(DisplayService::spy_update_count == 0);
+  test_spy::snapshot_to_return.fg_current_ma = BmsInvalid::CURRENT_MA;
+  A::on_bms_status_timer(orch);
+  CHECK(DisplayService::spy_update_count == 1);
+  values = f.ui_manager.build_values(A::build_context(orch));
+  CHECK(std::string(values.list.rows[3].text) == "FG --");
+  open_ui_row(f, orch, "Back");
+  A::on_bms_status_timer(orch);
+  CHECK(test_spy::bms_poll_count == before + 2);
+}
+
 TEST_CASE("on_input: CalibrateCo2 UI action triggers co2 calibration request",
           "[Orchestrator][calibration]") {
   TestFixture f;

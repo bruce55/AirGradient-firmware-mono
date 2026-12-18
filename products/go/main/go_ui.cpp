@@ -52,10 +52,8 @@ static constexpr uint8_t TOUCH_LED_COUNT = 3;
 static const char *const BUZZER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t BUZZER_COUNT = 2;
 
-static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%", "Discharge to 60%",
-                                                   "Cancel discharge"};
-static constexpr uint8_t CHARGE_LIMIT_DISCHARGE = 2;
-static constexpr uint8_t CHARGE_LIMIT_CANCEL_DISCHARGE = 3;
+static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off",    "20-30%", "30-40%", "40-50%",
+                                                   "50-60%", "60-70%", "70-80%"};
 
 static const char *const LOCAL_SERVER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t LOCAL_SERVER_COUNT = 2;
@@ -554,7 +552,13 @@ void UIManager::sync_settings(const GoSettings &s) {
   _setting_tracking_interval_seconds = s.tracking_interval_seconds;
   _setting_idle_interval_seconds = s.idle_interval_seconds;
   _setting_log_measurements = s.log_measurements;
-  _setting_charge_limit = s.charge_limit_enabled;
+  _target = s.charge_target;
+  _setting_charge_limit = s.charge_limit_enabled ? _target / 10 - 2 : 0;
+  _automatic = s.auto_discharge;
+  for (uint8_t i = 0; i < std::size(DISCHARGE_HOURS); ++i) {
+    if (DISCHARGE_HOURS[i] == s.discharge_hours)
+      _delay_index = i;
+  }
   _setting_wifi = s.wifi_enabled;
 
   if (_screen == Screen::SettingsChoice && (_editing_setting_id == SettingId::IdleInterval ||
@@ -615,7 +619,10 @@ void UIManager::apply_to_settings(GoSettings &settings) const {
   }
 
   settings.log_measurements = _setting_log_measurements;
-  settings.charge_limit_enabled = _setting_charge_limit;
+  settings.charge_limit_enabled = _setting_charge_limit != 0;
+  settings.charge_target = _target;
+  settings.auto_discharge = _automatic;
+  settings.discharge_hours = DISCHARGE_HOURS[_delay_index];
   settings.wifi_enabled = _setting_wifi;
 
   // Auto-lock: index 0=Off(0s), 1=10s, 2=30s, 3=60s
@@ -816,7 +823,13 @@ void UIManager::navigate_back() {
     _settings_index = SETTINGS_DISPLAY_TOUCH;
     break;
   case Screen::SettingsChoice:
-    _screen = _choice_parent;
+    if (_editing_setting_id == SettingId::Delay ||
+        _editing_setting_id == SettingId::BatteryDetails) {
+      _settings_choice_index = _editing_setting_id == SettingId::Delay ? 4 : 2;
+      _editing_setting_id = SettingId::Discharge;
+    } else {
+      _screen = _choice_parent;
+    }
     break;
   case Screen::About:
     _screen = Screen::Settings;
@@ -1004,13 +1017,14 @@ const UIManager::SettingId *UIManager::group_items(Screen screen, uint8_t &count
   static constexpr SettingId OPERATIONS[] = {
       SettingId::IdleInterval,    SettingId::TrackingInterval, SettingId::GpsMode,
       SettingId::AutoLock,        SettingId::Co2Calibration,   SettingId::Buzzer,
-      SettingId::LogMeasurements, SettingId::ChargeLimit};
+      SettingId::LogMeasurements, SettingId::ChargeLimit,      SettingId::Discharge,
+      SettingId::ChargeFull};
   static constexpr SettingId DISPLAY_TOUCH[] = {
       SettingId::PinnedChart,      SettingId::Units,
       SettingId::AltitudeUnit,     SettingId::PmDisplay,
       SettingId::BackLedIndicator, SettingId::BackLedBrightness,
       SettingId::TouchLed};
-  static_assert(sizeof(OPERATIONS) / sizeof(OPERATIONS[0]) + 2 <= MAX_LIST_ROWS);
+  static_assert(PAGE_SIZE + 2 <= MAX_LIST_ROWS);
   static_assert(sizeof(DISPLAY_TOUCH) / sizeof(DISPLAY_TOUCH[0]) + 2 <= MAX_LIST_ROWS);
 
   if (screen == Screen::WifiSettings) {
@@ -1055,8 +1069,13 @@ uint8_t UIManager::setting_option_count(SettingId setting_id) const {
   case SettingId::GpsMode:
     return GPS_MODE_COUNT;
   case SettingId::ChargeLimit:
-    return _setting_charge_limit ? sizeof(CHARGE_LIMIT_OPTIONS) / sizeof(*CHARGE_LIMIT_OPTIONS)
-                                 : CHARGE_LIMIT_DISCHARGE;
+    return std::size(CHARGE_LIMIT_OPTIONS);
+  case SettingId::Discharge:
+    return 4;
+  case SettingId::BatteryDetails:
+    return 0; // Read-only, only Exit and Back are selectable.
+  case SettingId::Delay:
+    return std::size(DISCHARGE_HOURS);
   case SettingId::LogMeasurements:
   case SettingId::Wifi:
     return 2;
@@ -1163,7 +1182,13 @@ void UIManager::apply_setting_choice(uint8_t option_index) {
     _setting_log_measurements = option_index != 0;
     break;
   case SettingId::ChargeLimit:
-    _setting_charge_limit = option_index != 0;
+    _setting_charge_limit = option_index;
+    if (option_index) {
+      _target = 20 + option_index * 10;
+      ++_group_index; // Focus the adjacent Discharge row without opening it.
+    } else {
+      _automatic = false;
+    }
     break;
   case SettingId::Wifi:
     _setting_wifi = option_index != 0;
@@ -1352,7 +1377,16 @@ UIActionResult UIManager::dispatch_settings_group(InputSource source, InputType 
       navigate_back();
     } else if (_group_index < count + 2) {
       const SettingId setting = items[_group_index - 2];
-      if (setting == SettingId::Co2Calibration)
+      if (setting == SettingId::ChargeFull) {
+        if (_charge.override_on)
+          return {UIAction::CancelFull};
+        if (!_setting_charge_limit)
+          show_snackbar("Already unlimited");
+        else if (!_charge.usb)
+          show_snackbar("Connect USB");
+        else
+          open_confirm(setting);
+      } else if (setting == SettingId::Co2Calibration)
         open_confirm(setting);
       else
         open_settings_choice(setting);
@@ -1395,15 +1429,30 @@ UIActionResult UIManager::dispatch_settings_choice(InputSource source, InputType
           result.action = UIAction::SetTrackingDuration;
           navigate_back();
         }
-      } else if (_editing_setting_id == SettingId::ChargeLimit &&
-                 option_index >= CHARGE_LIMIT_DISCHARGE) {
-        if (option_index == CHARGE_LIMIT_CANCEL_DISCHARGE) {
+      } else if (_editing_setting_id == SettingId::Delay) {
+        _delay_index = option_index;
+        navigate_back();
+        result.action = UIAction::SettingsChanged;
+      } else if (_editing_setting_id == SettingId::Discharge) {
+        if (option_index == 0) {
+          _editing_setting_id = SettingId::BatteryDetails;
+          _settings_choice_index = 1;
+        } else if (option_index == 3 && (_charge.active || _charge.stopping)) {
           result.action = UIAction::StopDischargeToLimit;
-          go_home();
+        } else if (!_setting_charge_limit) {
+          show_snackbar("Set charge limit");
+        } else if (option_index == 1) {
+          _automatic = !_automatic;
+          result.action = UIAction::SettingsChanged;
+        } else if (option_index == 2) {
+          _editing_setting_id = SettingId::Delay;
+          _settings_choice_index = 2 + _delay_index;
+        } else if (_charge.ready && !_charge.override_on && _charge.usb) {
+          open_confirm(SettingId::Discharge);
         } else {
-          // Keep the standard Back destination on the owning Operations row.
-          navigate_back();
-          open_confirm(SettingId::ChargeLimit);
+          char reason[32];
+          charge_summary(reason, sizeof(reason));
+          show_snackbar(reason);
         }
       } else if (_editing_setting_id == SettingId::PlayMelody) {
         // Play Melody is a transient action, not a persistent setting.
@@ -1476,8 +1525,12 @@ UIActionResult UIManager::dispatch_confirm(InputSource source, InputType type) {
         result.action = UIAction::ClearData;
       } else if (_confirm_source_setting == SettingId::Co2Calibration) {
         result.action = UIAction::CalibrateCo2;
-      } else if (_confirm_source_setting == SettingId::ChargeLimit) {
+      } else if (_confirm_source_setting == SettingId::Discharge) {
+        _screen = _confirm_parent;
         result.action = UIAction::StartDischargeToLimit;
+      } else if (_confirm_source_setting == SettingId::ChargeFull) {
+        _screen = _confirm_parent;
+        result.action = UIAction::ChargeFull;
       } else if (_confirm_source_setting == SettingId::FgLearning) {
         // Orchestrator writes factory state and reboots into FG learning.
         result.action = UIAction::ArmFgLearning;
@@ -1926,7 +1979,8 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
 
   uint8_t count = 0;
   const SettingId *items = group_items(_screen, count);
-  for (uint8_t i = 0; i < count; ++i) {
+  const uint8_t start = _group_index > PAGE_SIZE + 1 ? _group_index - PAGE_SIZE - 1 : 0;
+  for (uint8_t i = start; i < count && i < start + PAGE_SIZE; ++i) {
     char label[48] = {};
     switch (items[i]) {
     case SettingId::Units:
@@ -1961,6 +2015,16 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
     case SettingId::LogMeasurements:
       (void)snprintf(label, sizeof(label), "Log Measurement %s",
                      _setting_log_measurements ? "On" : "Off");
+      break;
+    case SettingId::Discharge:
+      snprintf(label, sizeof(label), "Discharge");
+      break;
+    case SettingId::ChargeFull:
+      snprintf(label, sizeof(label), "%s",
+               !_charge.override_on ? "Charge to 100%"
+               : _charge.full       ? "Full / Cancel"
+               : _charge.charging   ? "Charging / Cancel"
+                                    : "Paused / Cancel");
       break;
     case SettingId::ChargeLimit:
       (void)snprintf(label, sizeof(label), "Charge limit %s",
@@ -1998,10 +2062,10 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
     default:
       break;
     }
-    copy_row(v, (uint8_t)(2 + i), label, false);
+    copy_row(v, (uint8_t)(2 + i - start), label, false);
   }
-  v.list.row_count = (uint8_t)(2 + count);
-  v.list.selected_row = _group_index;
+  v.list.row_count = 2 + (count > PAGE_SIZE ? PAGE_SIZE : count);
+  v.list.selected_row = _group_index - start;
 }
 
 void UIManager::populate_settings_choice_rows(DisplayValues &v) const {
@@ -2016,6 +2080,64 @@ void UIManager::populate_settings_choice_rows(DisplayValues &v) const {
   }
 
   const uint8_t option_count = setting_option_count(_editing_setting_id);
+  char line[32];
+  if (_editing_setting_id == SettingId::Discharge || showing_battery_details()) {
+    charge_summary(line, sizeof(line));
+    const bool details = showing_battery_details();
+    copy_row(v, 2, line, details);
+    if (details) {
+      auto field = [&](int row, const char *name, std::optional<int> value, const char *unit) {
+        if (value)
+          snprintf(line, sizeof(line), row == 3 ? "%s %+d %s" : "%s %d %s", name, *value, unit);
+        else
+          snprintf(line, sizeof(line), "%s --", name);
+        copy_row(v, row, line, true);
+      };
+      field(3, "FG", _charge.current, "mA");
+      field(4, "Charger", _charge.die, "C");
+      field(5, "Pack NTC", _charge.pack, "C");
+      field(6, "Gauge", _charge.gauge, "C");
+      field(7, "SOC", _charge.soc, "%");
+      const char *mode = !_charge.usb       ? "USB absent"
+                         : _charge.active   ? "BAT sink on"
+                         : _charge.full     ? "Battery full"
+                         : _charge.charging ? "Charging"
+                         : _charge.capped   ? "Limit paused"
+                                            : "USB idle";
+      copy_row(v, 8, mode, true);
+      if (_charge.override_on)
+        snprintf(line, sizeof(line), "100%% this session");
+      else if (_setting_charge_limit)
+        snprintf(line, sizeof(line), "Limit %d-%d%%", _target - 10, _target);
+      else
+        snprintf(line, sizeof(line), "Charge limit Off");
+      copy_row(v, 9, line, true);
+      v.list.row_count = 10;
+    } else {
+      copy_row(v, 3, _automatic ? "Auto discharge On" : "Auto discharge Off", false);
+      snprintf(line, sizeof(line), "USB delay %dh", DISCHARGE_HOURS[_delay_index]);
+      copy_row(v, 4, line, false);
+      snprintf(line, sizeof(line), "Discharge to %d%%", _target);
+      copy_row(v, 5,
+               _charge.active || _charge.stopping ? "Stop discharge"
+               : !_setting_charge_limit           ? "Set charge limit"
+                                                  : line,
+               false);
+      v.list.row_count = 6;
+    }
+    v.list.selected_row = _settings_choice_index;
+    return;
+  }
+  if (_editing_setting_id == SettingId::Delay) {
+    for (uint8_t i = 0; i < option_count; ++i) {
+      snprintf(line, sizeof(line), "%d hour%s", DISCHARGE_HOURS[i],
+               DISCHARGE_HOURS[i] == 1 ? "" : "s");
+      copy_row(v, i + 2, line, false);
+    }
+    v.list.row_count = 2 + option_count;
+    v.list.selected_row = _settings_choice_index;
+    return;
+  }
   const char *const *options = nullptr;
 
   switch (_editing_setting_id) {
@@ -2125,13 +2247,17 @@ void UIManager::populate_confirm_rows(DisplayValues &v) const {
   copy_row(v, 0, "Exit", false);
   copy_row(v, 1, "Back", false);
 
+  char target[32];
   const char *question = "Confirm?";
   if (_confirm_source_setting == SettingId::ClearData) {
     question = "Clear Data?";
   } else if (_confirm_source_setting == SettingId::Co2Calibration) {
     question = "Calibrate CO2?";
-  } else if (_confirm_source_setting == SettingId::ChargeLimit) {
-    question = "Discharge to 60%?";
+  } else if (_confirm_source_setting == SettingId::Discharge) {
+    snprintf(target, sizeof(target), "Discharge to %d%%?", _target);
+    question = target;
+  } else if (_confirm_source_setting == SettingId::ChargeFull) {
+    question = "Charge to 100%?";
   } else if (_confirm_source_setting == SettingId::FgLearning) {
     question = "Start Battery Calibration?";
   }
@@ -2375,4 +2501,52 @@ void UIManager::populate_chart(DisplayValues &v, const ChartHistoryView &history
 int UIManager::editing_measure_interval_seconds(SettingId id) const {
   return id == SettingId::TrackingInterval ? _setting_tracking_interval_seconds
                                            : _setting_idle_interval_seconds;
+}
+
+void UIManager::charge_summary(char *label, size_t size) const {
+  const char *state = "Ready";
+  if (_charge.stopping)
+    state = "Stopping";
+  else if (!_setting_charge_limit)
+    state = "Limit off";
+  else if (_charge.override_on)
+    state = "100% mode";
+  else if (!_charge.usb)
+    state = "Need USB";
+  else if (_charge.active)
+    state = "Discharging";
+  else if (_charge.soc && *_charge.soc <= _target)
+    state = "At target";
+  else if (!_charge.ready)
+    state = "Unavailable";
+  else if (_automatic && _charge.blocked)
+    state = "Manual only";
+  else if (_automatic && _charge.minutes > 0) {
+    snprintf(label, size, "Status Wait %d:%02d", _charge.minutes / 60, _charge.minutes % 60);
+    return;
+  }
+  snprintf(label, size, "Status %s", state);
+}
+
+bool UIManager::sync_charge(const ChargeView &view) {
+  const bool details = showing_battery_details();
+  const bool menu =
+      _screen == Screen::SettingsChoice && _editing_setting_id == SettingId::Discharge;
+  const auto old = _charge;
+  _charge = view;
+  if (_screen == Screen::Operations)
+    return old.override_on != view.override_on ||
+           (view.override_on && (old.full != view.full || old.charging != view.charging));
+  if (!details && !menu)
+    return false;
+  return old.usb != view.usb || old.ready != view.ready || old.active != view.active ||
+         old.stopping != view.stopping || old.blocked != view.blocked ||
+         old.override_on != view.override_on ||
+         (_automatic && !view.blocked && view.ready && !view.active &&
+          old.minutes != view.minutes) ||
+         (details &&
+          (old.capped != view.capped || old.full != view.full || old.charging != view.charging)) ||
+         (old.soc.value_or(101) <= _target) != (view.soc.value_or(101) <= _target) ||
+         (details && (old.soc != view.soc || old.current != view.current || old.die != view.die ||
+                      old.pack != view.pack || old.gauge != view.gauge));
 }

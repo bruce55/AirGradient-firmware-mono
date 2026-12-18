@@ -112,6 +112,9 @@ static char *fmt_fg_flags(uint16_t flags, char *buf, size_t len) {
 
 RTC_DATA_ATTR static RtcAppState s_rtc_state;
 RTC_DATA_ATTR static bool s_rtc_state_valid = false;
+RTC_DATA_ATTR static int s_latch_target = 60;
+// Preserve a veto across deep sleep, never a request or a start timestamp.
+RTC_DATA_ATTR static bool s_auto_blocked = false;
 RTC_DATA_ATTR static bool s_charge_limit_latched = false;
 RTC_DATA_ATTR static bool s_charge_limit_thermal_block = false;
 RTC_DATA_ATTR static uint64_t s_charge_check_deadline_ms = 0;
@@ -122,7 +125,9 @@ RTC_DATA_ATTR static uint64_t s_charge_check_deadline_ms = 0;
 
 PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config,
                            bool charge_enabled)
-    : _bms(bms), _gpio(gpio), _config(config), _applied_charge_enabled(charge_enabled) {}
+    : _bms(bms), _gpio(gpio), _config(config), _applied_charge_enabled(charge_enabled) {
+  _blocked = s_auto_blocked;
+}
 
 void PowerService::set_bms(BmsDevice *bms, bool charge_enabled) {
   _bms = bms;
@@ -135,25 +140,98 @@ void PowerService::set_fuel_gauge(FuelGaugeDevice *fg) { _fg = fg; }
 // BMS operations
 // ---------------------------------------------------------------------------
 
-void PowerService::set_charge_limit_enabled(bool enabled) {
-  if (_charge_limit_enabled == enabled) {
+void PowerService::set_charge_limit_enabled(bool enabled, int target, bool automatic, int hours) {
+  const bool range_changed = _charge_limit_enabled != enabled || _target != target;
+  const uint64_t delay = hours * 3600000ULL;
+  automatic &= enabled;
+  if (!range_changed && automatic == _auto && delay == _delay_ms)
+    return;
+  _since.reset();
+  _remaining_ms = _delay_ms = delay;
+  _auto = automatic;
+  _eligible = false;
+  if (range_changed) {
+    _full = false;
+    _charge_limit_enabled = enabled;
+    _target = target;
+    _charge_limit_soc_valid = false;
+    _charge_limit_latched = enabled && s_latch_target == target && s_charge_limit_latched;
+    _thermal_charge_disabled |= enabled && s_charge_limit_thermal_block;
+    if (!enabled) {
+      s_charge_limit_latched = false;
+      s_charge_limit_thermal_block = false;
+    }
+  }
+  if (discharge_to_limit_pending())
+    stop_discharge_to_limit();
+}
+
+void PowerService::observe_usb(BmsPowerSource source) {
+  _usb = bms_power_source_has_external_input(source);
+  if (!_usb) {
+    _eligible = false;
+    _since.reset();
+    _remaining_ms = _delay_ms;
+    if (source != BmsPowerSource::Unknown)
+      _blocked = false;
+    if (_full) {
+      _full = false;
+      reconcile_charging();
+    }
     return;
   }
-  _charge_limit_enabled = enabled;
-  if (!enabled) {
-    stop_discharge_to_limit();
+  if (!_auto && !_full)
+    return;
+  const uint64_t now = RTOS::get_time_ms();
+  // A missed full poll breaks continuity. Never count sleep or stalled time.
+  constexpr uint64_t MAX_GAP_MS = CHARGE_CHECK_INTERVAL_MS + 5000;
+  if (!_since || now - _last_usb_ms > MAX_GAP_MS) {
+    if (_since && _full) {
+      _full = false;
+      reconcile_charging();
+    }
+    _since = now;
   }
-  _charge_limit_soc_valid = false;
-  _charge_limit_latched = enabled && s_charge_limit_latched;
-  _thermal_charge_disabled |= enabled && s_charge_limit_thermal_block;
-  if (!enabled) {
-    s_charge_limit_latched = false;
-    s_charge_limit_thermal_block = false;
+  _last_usb_ms = now;
+  const auto elapsed = now - *_since;
+  _remaining_ms = elapsed >= _delay_ms ? 0 : _delay_ms - elapsed;
+}
+
+bool PowerService::set_charge_full(bool enable) {
+  if (!enable) {
+    _full = false;
+    reconcile_charging();
+    return true;
   }
+  if (!_charge_limit_enabled || !_bms)
+    return false;
+  _blocked = true;
+  // Always clear and read back the interlock, even after an uncertain write.
+  _discharge_state = DischargeState::Stopping;
+  if (!_bms->set_battery_discharge_lease(false))
+    return false;
+  _discharge_state = DischargeState::Idle;
+  _applied_charge_enabled = false;
+  const auto s = poll_bms();
+  if (!_usb || !_charge_limit_soc_valid || !s.charger_status.is_charging_state_valid() ||
+      s.charger_status.watchdog_expired || s.charger_status.safety_timer_expired ||
+      !s.telemetry.is_battery_temperature_valid() || _thermal_charge_disabled ||
+      _manual_charge_disabled || s.ship_mode_request != ShipModeRequest::None)
+    return false;
+  _full = true;
+  _blocked = true;
+  _last_usb_ms = RTOS::get_time_ms();
+  _since = _last_usb_ms;
+  reconcile_charging();
+  if (_applied_charge_enabled != true) {
+    _full = false;
+    reconcile_charging();
+  }
+  return _full;
 }
 
 bool PowerService::charge_limit_inhibits_charging() const {
-  return _charge_limit_enabled && (_charge_limit_latched || !_charge_limit_soc_valid);
+  return !_full && _charge_limit_enabled && (_charge_limit_latched || !_charge_limit_soc_valid);
 }
 
 bool PowerService::charge_limit_paused() const {
@@ -173,7 +251,7 @@ void PowerService::reconcile_charging() {
 }
 
 bool PowerService::start_discharge_to_limit() {
-  if (!_charge_limit_enabled || _bms == nullptr || discharge_to_limit_pending()) {
+  if (_full || !_charge_limit_enabled || _bms == nullptr || discharge_to_limit_pending()) {
     return false;
   }
   _discharge_state = DischargeState::Starting;
@@ -186,6 +264,7 @@ bool PowerService::stop_discharge_to_limit() {
   if (!discharge_to_limit_pending()) {
     return true;
   }
+  _blocked = _usb || _blocked;
   _discharge_state = DischargeState::Stopping;
   if (_bms == nullptr || !_bms->set_battery_discharge_lease(false)) {
     return false;
@@ -209,7 +288,9 @@ bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
   return _charge_limit_enabled && !_manual_charge_disabled && !_thermal_charge_disabled &&
          s.ship_mode_request == ShipModeRequest::None &&
          s.battery_percent_source == BatteryPercentSource::FuelGauge &&
-         s.fg_soc_percent > CHARGE_STOP_PERCENT &&
+         s.fg_soc_percent > _target && t.is_battery_temperature_valid() &&
+         s.fg_current_ma != BmsInvalid::CURRENT_MA &&
+         s.fg_internal_temperature_c > BmsInvalid::FG_TEMP_C &&
          !(s.fg_flags & (FgFlags::ITPOR | FgFlags::CFGUP)) && t.battery_voltage >= MIN_BATTERY_V &&
          t.battery_voltage <= MAX_BATTERY_V && t.charging_voltage >= MIN_INPUT_V &&
          t.charging_voltage <= MAX_INPUT_V && t.die_temperature_c != BmsInvalid::TEMPERATURE_C &&
@@ -226,9 +307,10 @@ void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool
   }
   constexpr uint64_t MAX_DISCHARGE_MS = 60ULL * 60 * 60 * 1000;
   const bool starting = _discharge_state == DischargeState::Starting;
+  const auto now = RTOS::get_time_ms();
   if (_discharge_state == DischargeState::Stopping || !fg_flags_ok ||
-      !discharge_conditions_ok(snapshot) ||
-      RTOS::get_time_ms() - _discharge_started_ms >= MAX_DISCHARGE_MS) {
+      !discharge_conditions_ok(snapshot) || (!starting && now - _last_lease_ms >= LEASE_MS) ||
+      now - _discharge_started_ms >= MAX_DISCHARGE_MS) {
     if (starting) {
       _discharge_state = DischargeState::Idle; // No sink write was attempted.
     } else {
@@ -243,6 +325,7 @@ void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool
     return;
   }
   _applied_charge_enabled = false;
+  _last_lease_ms = now;
   _discharge_state = DischargeState::Active;
   if (starting) {
     AG_LOGI(TAG, "Battery discharge started at %u%%", snapshot.fg_soc_percent);
@@ -407,13 +490,27 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     // A voltage-curve estimate changes under load and charging; only the
     // fuel gauge can release this inhibit. Keep the latch across bad reads.
     _charge_limit_soc_valid = fg_soc_ok;
-    if (fg_soc_ok && fg_soc >= CHARGE_STOP_PERCENT) {
+    if (fg_soc_ok && fg_soc >= _target) {
       _charge_limit_latched = true;
-    } else if (fg_soc_ok && fg_soc <= CHARGE_RESUME_PERCENT) {
+    } else if (fg_soc_ok && fg_soc <= _target - CHARGE_BAND) {
       _charge_limit_latched = false;
     }
+    s_latch_target = _target;
     s_charge_limit_latched = _charge_limit_latched;
     s_charge_limit_thermal_block = _thermal_charge_disabled;
+  }
+  observe_usb(status.charger_status.power_source);
+  if (_full &&
+      (!fg_soc_ok || !telemetry_ok || !telemetry.is_battery_temperature_valid() ||
+       status.charger_status.watchdog_expired || status.charger_status.safety_timer_expired ||
+       !status.charger_status.is_charging_state_valid()))
+    _full = false;
+  _eligible = fg_flags_ok && discharge_conditions_ok(status);
+  if (_auto && !_blocked && !_full && _eligible && !discharge_to_limit_pending() && _since &&
+      _remaining_ms == 0) {
+    _blocked = true; // One attempt per connection, including a failed lease.
+    _discharge_state = DischargeState::Starting;
+    _discharge_started_ms = RTOS::get_time_ms();
   }
   update_discharge_to_limit(status, fg_flags_ok);
   reconcile_charging();
@@ -564,10 +661,13 @@ bool PowerService::poll_charging_status(BmsChargingState &state) {
 bool PowerService::poll_status(BmsStatus &status) {
   status = BmsStatus{};
   const bool ok = _bms != nullptr && _bms->read_status(status);
+  observe_usb(ok ? status.power_source : BmsPowerSource::Unknown);
   if (discharge_to_limit_pending() &&
       (_discharge_state == DischargeState::Stopping || !ok ||
        !bms_power_source_has_external_input(status.power_source) || status.thermal_regulation ||
-       status.input_voltage_regulation || status.watchdog_expired)) {
+       status.input_voltage_regulation || status.watchdog_expired || status.safety_timer_expired ||
+       status.vsys_regulation || !status.is_charging_state_valid() ||
+       RTOS::get_time_ms() - _last_lease_ms >= LEASE_MS)) {
     (void)stop_discharge_to_limit();
   }
   if (!ok) {
@@ -773,7 +873,7 @@ PowerService::SleepDecision PowerService::decide_sleep(const GoSettings &setting
                                                        uint32_t awake_ms,
                                                        bool wifi_fallback) const {
   // Tracking and Wi-Fi policy control sleep; gas sampling and GPS do not.
-  if (discharge_to_limit_pending() ||
+  if (_full || (_auto && _usb) || discharge_to_limit_pending() ||
       !GoRuntimePolicy{settings, tracking, wifi_fallback}.sleep_allowed()) {
     return {SleepType::None, 0};
   }
@@ -837,6 +937,7 @@ uint64_t PowerService::charge_check_deadline_ms() { return s_charge_check_deadli
 void PowerService::clear_charge_check_deadline() { s_charge_check_deadline_ms = 0; }
 
 void PowerService::enter_sleep(uint32_t sleep_duration_ms) {
+  s_auto_blocked = _blocked;
   [[maybe_unused]] uint32_t timer_ms = sleep_duration_ms;
   if (_charge_limit_enabled && !(_charge_limit_latched && charge_limit_paused()) &&
       sleep_duration_ms > CHARGE_CHECK_INTERVAL_MS) {
@@ -963,6 +1064,8 @@ RtcAppState load_rtc_app_state() {
 #ifdef TEST_HOST
 void invalidate_rtc_app_state_for_test() {
   s_rtc_state_valid = false;
+  s_latch_target = 60;
+  s_auto_blocked = false;
   s_charge_limit_latched = false;
   s_charge_limit_thermal_block = false;
   s_charge_check_deadline_ms = 0;
