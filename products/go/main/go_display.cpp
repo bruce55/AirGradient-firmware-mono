@@ -695,8 +695,9 @@ bool is_list_screen(Screen screen) {
 // Any reason-specific shutdown screen.
 bool is_shutdown_screen(Screen screen) {
   return screen == Screen::ShutdownUser || screen == Screen::ShutdownCharging ||
-         screen == Screen::ShutdownCharged || screen == Screen::ShutdownDischarge ||
-         screen == Screen::ShutdownTemperature || screen == Screen::ShutdownTemperatureLow;
+         screen == Screen::ShutdownCharged || screen == Screen::ShutdownChargePaused ||
+         screen == Screen::ShutdownDischarge || screen == Screen::ShutdownTemperature ||
+         screen == Screen::ShutdownTemperatureLow;
 }
 
 // A "navigable" screen is one the user reaches through normal menu interaction.
@@ -1616,6 +1617,7 @@ void DisplayService::_render_frame(const DisplayValues &v) {
   case Screen::ShutdownUser:
   case Screen::ShutdownCharging:
   case Screen::ShutdownCharged:
+  case Screen::ShutdownChargePaused:
   case Screen::ShutdownDischarge:
   case Screen::ShutdownTemperature:
   case Screen::ShutdownTemperatureLow:
@@ -1996,6 +1998,9 @@ void DisplayService::_draw_shutdown(Screen s) {
   case Screen::ShutdownCharged:
     draw_shutdown_charge_icon(&_u8g2, SCREEN_W / 2, SHUTDOWN_ICON_CENTER_Y, true);
     draw_shutdown_text(&_u8g2, "Battery Full", "", "Hold power button", "to turn on");
+    break;
+  case Screen::ShutdownChargePaused:
+    draw_shutdown_text(&_u8g2, "Charging", "Paused", "Hold power button", "to turn on");
     break;
   case Screen::ShutdownDischarge:
     draw_shutdown_battery_low_icon(&_u8g2, SCREEN_W / 2, SHUTDOWN_ICON_CENTER_Y);

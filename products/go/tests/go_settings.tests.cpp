@@ -153,7 +153,7 @@ private:
   std::size_t _write_attempt_count = 0;
 };
 
-static constexpr std::size_t GO_SETTINGS_WRITE_COUNT = 35;
+static constexpr std::size_t GO_SETTINGS_WRITE_COUNT = 36;
 
 // ============================================================================
 // Defaults — load from empty store returns struct defaults
@@ -167,6 +167,7 @@ TEST_CASE("load from empty store returns struct defaults", "[settings]") {
   REQUIRE(s.idle_interval_seconds == 300);
   REQUIRE(s.gps_mode == GpsMode::OnWhenTracking);
   REQUIRE(s.wifi_enabled == false);
+  REQUIRE_FALSE(s.charge_limit_enabled);
   REQUIRE(s.use_fahrenheit == false);
   REQUIRE(s.use_feet == false);
   REQUIRE(s.pm_use_usaqi == false);
@@ -186,6 +187,22 @@ TEST_CASE("load from empty store returns struct defaults", "[settings]") {
   REQUIRE(s.corrections.pm25.algorithm == Pm25CorrectionAlgorithm::None);
   REQUIRE(s.corrections.temperature.algorithm == LinearCorrectionAlgorithm::None);
   REQUIRE(s.corrections.humidity.algorithm == LinearCorrectionAlgorithm::None);
+}
+
+// ============================================================================
+// Charge limit
+// ============================================================================
+
+TEST_CASE("charge limit persists independently of other fields", "[settings][charge_limit]") {
+  FakeConfigStore store;
+  GoSettings original{};
+  GoSettings candidate = original;
+  candidate.charge_limit_enabled = true;
+  CHECK_FALSE(candidate.equals(original));
+  REQUIRE(save_go_settings(store, candidate));
+  CHECK(load_go_settings(store).equals(candidate));
+  REQUIRE(save_go_settings(store, original));
+  CHECK(load_go_settings(store).equals(original));
 }
 
 // ============================================================================

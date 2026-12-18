@@ -9,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -162,6 +163,9 @@ extern uint32_t route_point_count;
 extern bool route_ended;
 extern bool cache_backed_up;
 extern bool bms_polled;
+extern bool charge_limit_enabled;
+extern bool charge_limit_paused;
+extern uint64_t charge_check_deadline;
 extern int bms_poll_count;
 extern bool state_saved;
 extern RtcAppState last_saved_state;
@@ -435,6 +439,7 @@ public:
   bool spi_init_called = false;
   bool fuel_gauge_init_called = false;
   bool bms_init_called = false;
+  bool initial_charge_enabled = true;
   int bms_init_attempts = 0;
   int bms_failures_remaining = 0;
   std::function<void()> bms_init_callback;
@@ -471,7 +476,7 @@ public:
     call_log.push_back("init_fuel_gauge");
     fuel_gauge_init_called = true;
   }
-  bool init_bms() override {
+  bool init_bms(bool charge_enabled) override {
     call_log.push_back("init_bms");
     bms_init_called = true;
     if (bms_init_callback) {
@@ -487,7 +492,8 @@ public:
       return false;
     }
     bms_available = true;
-    _power.set_bms(&_bms);
+    initial_charge_enabled = charge_enabled;
+    _power.set_bms(&_bms, charge_enabled);
     return true;
   }
   void init_core() override {
@@ -760,6 +766,56 @@ TEST_CASE("select_boot_path: shutdown request overrides timer fast path") {
 // ============================================================================
 // Tests: charging-only boot
 // ============================================================================
+
+TEST_CASE("Charging-only boot samples charge limit without starting the app", "[charge_limit]") {
+  test_spy::reset();
+  test_spy::power_on_reset = true;
+  test_spy::snapshot_to_return.charger_status.power_source = BmsPowerSource::UsbDcp;
+  test_spy::charge_limit_paused = true;
+  MockBoard board;
+  board.settings.charge_limit_enabled = true;
+  board._bms.status.power_source = BmsPowerSource::UsbDcp;
+  int wakes = 0;
+  test_spy::light_sleep_callback = [&] { return ++wakes == 2; };
+
+  GoApp(board).run();
+
+  CHECK_FALSE(board.initial_charge_enabled);
+  CHECK(test_spy::charge_limit_enabled);
+  CHECK(test_spy::bms_poll_count == 2); // At boot and after one timer wake.
+  CHECK(DisplayService::spy_last_screen == Screen::ShutdownChargePaused);
+  CHECK_FALSE(board.sensors_called);
+  CHECK(board.restart_called);
+}
+
+TEST_CASE("Timer charge checks preserve sensor schedule and button wake", "[charge_limit]") {
+  test_spy::reset();
+  ScopedRetainedClock clock(30000);
+  test_spy::wake_cause = WakeCause::Timer;
+  test_spy::charge_check_deadline = 300000;
+  MockBoard board;
+  board.settings.charge_limit_enabled = true;
+  bool press_button_during_check = false;
+  SECTION("timer wake") {}
+  SECTION("button interrupts the charge check") { press_button_during_check = true; }
+  board.press_button_on_isr_install = press_button_during_check;
+
+  GoApp(board).run();
+
+  CHECK_FALSE(board.initial_charge_enabled);
+  CHECK(test_spy::charge_limit_enabled);
+  CHECK(test_spy::bms_polled);
+  if (press_button_during_check) {
+    CHECK(test_spy::orchestrator_wake_cause == WakeCause::Button);
+    CHECK(test_spy::charge_check_deadline == 0);
+    CHECK_FALSE(test_spy::enter_sleep_called);
+  } else {
+    CHECK_FALSE(board.sensors_called);
+    CHECK_FALSE(board.spi_init_called);
+    CHECK(test_spy::enter_sleep_called);
+    CHECK(test_spy::enter_sleep_duration_ms == 270000);
+  }
+}
 
 TEST_CASE("Charging-only detection: probes eligibility without running a boot path") {
   test_spy::reset();
@@ -2377,7 +2433,7 @@ TEST_CASE("execute_fast_path: init ordering — init_core before load_settings b
   CHECK(board.call_index("init_core") < board.call_index("init_fuel_gauge"));
   CHECK(board.call_index("init_fuel_gauge") < board.call_index("init_bms"));
   CHECK(board.call_index("init_core") < board.call_index("init_bms"));
-  CHECK(board.call_index("init_bms") < board.call_index("load_settings"));
+  CHECK(board.call_index("load_settings") < board.call_index("init_bms"));
   CHECK(board.call_index("init_core") < board.call_index("load_settings"));
   CHECK(board.call_index("load_settings") < board.call_index("sensors"));
 }

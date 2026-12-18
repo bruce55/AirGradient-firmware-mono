@@ -27,8 +27,9 @@ For AGo, the power service also manages:
   temperatures outside that range request the corresponding
   `ShipModeRequest::UnderTemperature` or `ShipModeRequest::OverTemperature`.
   An invalid NTC reading disables charging only and does not request shutdown
-- **Charge completion:** the charger terminates and recharges autonomously on
-  V1 and V2. Fuel-gauge percentage and FC do not disable charging
+- **Charge completion:** by default, the charger terminates and recharges
+  autonomously on V1 and V2. The optional [60% charge limit](#optional-60-charge-limit)
+  can pause battery charging earlier; fuel-gauge FC is not a charge inhibit
 - **BMS watchdog wrapper:** `set_watchdog_timeout_ms()` forwards to the
   HAL without adding policy
 
@@ -265,12 +266,36 @@ watchdog, brownout, and other non-deep-sleep resets reload its invalid
 initializer and begin a new session. Uptime is not part of `RtcAppState`, and
 `PowerService` does not update it during sleep entry.
 
+## Optional 60% Charge Limit
+
+On-device **Settings > Operations > Charge limit** selects **Off** (default)
+or **60%**. A successful save takes effect immediately. When enabled, charging
+stops when the fuel gauge reports at least 60% and resumes at 55% or below.
+The two thresholds avoid frequent toggling around 60%. Switching to Off
+restores ordinary charging, subject to the temperature and factory manual
+inhibits. Factory battery calibration ignores the user limit.
+
+The policy controls only the charger's `EN_CHG` bit. It does not change the USB
+input path, HIZ, or PMID configuration, and it does not command the battery to
+discharge when enabled on a battery already above 60%. If fuel-gauge SOC is unavailable
+or invalid, the policy pauses charging until a valid reading returns or the
+setting is turned off. The charger voltage estimate remains available for
+display, but is not used to decide when to resume charging.
+
+With the limit on, charger initialization defers charging until the first
+valid fuel-gauge and temperature check. The hysteresis state survives
+deep sleep. When charging can still be active, a long locked sleep includes
+charger checks about every 30 seconds without taking extra air measurements.
+These checks also cover USB connected during sleep. Once the limit has
+paused charging at the cap, the normal measurement wake checks for a
+refill. Charge checks add some wake time when the setting is enabled.
+
 ## Charging-Only Light Sleep
 
 `GoApp::run_charging_only()` keeps the application off while external power is
 present. After boot detection initializes the charger, the runner initializes
-the fuel gauge, disables PM power, paints `ShutdownCharging` or `ShutdownCharged`
-from the boot-detection status, stops the display
+the fuel gauge, disables PM power, paints the applicable charging screen,
+stops the display
 worker, and puts the panel to sleep. Each iteration feeds the external watchdog
 from the main CPU and calls `enter_light_sleep(2000)`. The LP-core watchdog
 feeder is not started, and the charger is not reinitialized on each poll.
@@ -282,8 +307,8 @@ button. If light-sleep entry fails, it logs the error and delays for the
 requested interval before returning.
 
 A button result restarts the ESP; software reset bypasses charging-only
-detection and enters normal startup. Otherwise, `poll_status()` checks external
-input. Failed or invalid status reads leave the charging page in place and
+detection and enters normal startup. Otherwise, the runner checks external
+input using a lightweight status poll or a full BMS poll with the cap enabled. Failed or invalid status reads leave the charging page in place and
 retry on the next iteration. A valid reading without external input triggers
 a full `ShutdownUser` refresh, puts the panel to sleep, and calls `shutdown()`.
 There is no cable or button recheck after the refresh, so reconnecting during
@@ -296,9 +321,11 @@ the Home plug-icon condition for known charger states, without checking fuel-gau
 percentage or FC. "Battery Full" therefore also covers inhibited charging; it
 is a display policy, not proof of charge completion. Unknown charging state and
 failed reads retain the current page. At startup, Charging is the default when
-the charging state is unknown. This loop uses status
-polling only; `poll_bms()` firmware temperature and voltage protection checks do
-not run here. Charger-chip protections and charge termination remain active.
+the charging state is unknown. With the cap enabled, the runner also looks at
+fuel-gauge SOC before sleeping and after each timer wake. It shows
+"Charging Paused" when the cap holds charging off or is waiting for valid SOC.
+The full poll also applies the thermal charge inhibit. Charger-chip protections
+and charge termination remain active in both modes.
 User-requested shutdown with USB attached also enters this boot path through
 the one-shot RTC request described under [Shutdown](#shutdown-qon--ship-mode).
 

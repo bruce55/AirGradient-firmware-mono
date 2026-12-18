@@ -259,7 +259,7 @@ void GoHardwareBoard::init_spi() {
   _spi_ready = true;
 }
 
-bool GoHardwareBoard::init_bms() {
+bool GoHardwareBoard::init_bms(bool charge_enabled) {
   if (_bms_driver != nullptr) {
     return true;
   }
@@ -270,7 +270,7 @@ bool GoHardwareBoard::init_bms() {
   config.input_voltage_limit_mv = 4600;
   config.min_system_voltage_mv = 3520;
   config.precharge_current_ma = 30;
-  config.enable_charging = true;
+  config.enable_charging = charge_enabled;
   config.enable_adc = true;
   if (variant() == BoardVariant::V2) {
     config.charge_voltage_mv = 4200;
@@ -304,8 +304,9 @@ bool GoHardwareBoard::init_bms() {
     return false;
   }
 
+  _bms_initial_charge_enabled = charge_enabled;
   if (_power != nullptr) {
-    _power->set_bms(_bms_driver);
+    _power->set_bms(_bms_driver, charge_enabled);
   }
   return true;
 }
@@ -757,7 +758,7 @@ PowerService &GoHardwareBoard::power() {
     } else if (variant() == BoardVariant::V1) {
       config.pin_pm_power = PIN_PM_POWER;
     }
-    _power = new PowerService(_bms_driver, gpio::native::hal, config);
+    _power = new PowerService(_bms_driver, gpio::native::hal, config, _bms_initial_charge_enabled);
     _power->init_ext_watchdog();
     _power->reset_ext_watchdog();
     if (_fuel_gauge != nullptr && _fuel_gauge->ready()) {

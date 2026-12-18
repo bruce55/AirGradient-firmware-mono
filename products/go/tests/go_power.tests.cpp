@@ -2021,7 +2021,7 @@ TEST_CASE("manual charging inhibit and temperature protection cannot override ea
     svc.poll_bms();
   }
   {
-    REQUIRE_CALL(mock_bms, set_charge_enable(false)).RETURN(true);
+    FORBID_CALL(mock_bms, set_charge_enable(trompeloeil::_));
     svc.set_manual_charge_disabled(true);
   }
   SECTION("thermal recovery leaves the manual inhibit active") {
@@ -2034,9 +2034,160 @@ TEST_CASE("manual charging inhibit and temperature protection cannot override ea
     svc.set_manual_charge_disabled(false);
   }
   SECTION("manual release leaves the thermal inhibit active") {
-    REQUIRE_CALL(mock_bms, set_charge_enable(false)).RETURN(true);
+    FORBID_CALL(mock_bms, set_charge_enable(trompeloeil::_));
     svc.set_manual_charge_disabled(false);
   }
+}
+
+TEST_CASE("charge limit cuts off at 60%, restarts at 55% and restores full charge when off",
+          "[PowerService][charge_limit]") {
+  invalidate_rtc_app_state_for_test();
+  MockBmsDevice bms;
+  MockFuelGaugeDevice fg;
+  PowerService power(&bms, test_gpio_hal, DEFAULT_CONFIG);
+  power.set_fuel_gauge(&fg);
+  power.set_charge_limit_enabled(true);
+  STUB_FG_READS(fg, 59, FgFlags::CHG);
+  STUB_BMS_READS(bms, 100.0f, BmsChargingState::FastCharge, BmsPowerSource::UsbSdp);
+  uint8_t soc = 59;
+  ALLOW_CALL(fg, read_soc_percent(trompeloeil::_)).LR_SIDE_EFFECT(_1 = soc).RETURN(true);
+
+  {
+    FORBID_CALL(bms, set_charge_enable(trompeloeil::_));
+    CHECK(power.poll_bms().battery_percentage == 59);
+    CHECK_FALSE(power.charge_limit_paused());
+  }
+  soc = 60;
+  {
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+    CHECK(power.charge_limit_paused());
+  }
+  {
+    FORBID_CALL(bms, set_charge_enable(trompeloeil::_));
+    for (const auto value : {61, 59, 56}) {
+      soc = value;
+      power.poll_bms();
+      CHECK(power.charge_limit_paused());
+    }
+  }
+  SECTION("hysteresis allows topping up after real discharge") {
+    soc = 55;
+    REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+    power.poll_bms();
+    CHECK_FALSE(power.charge_limit_paused());
+  }
+  SECTION("turning off the limit restores charging above the cap") {
+    soc = 65;
+    power.set_charge_limit_enabled(false);
+    REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+    power.poll_bms();
+    CHECK_FALSE(power.charge_limit_paused());
+  }
+}
+
+TEST_CASE("charge limit retains the cutoff across sleep and rejects voltage fallback",
+          "[PowerService][charge_limit]") {
+  invalidate_rtc_app_state_for_test();
+  MockBmsDevice bms;
+  MockFuelGaugeDevice fg;
+  PowerService power(&bms, test_gpio_hal, DEFAULT_CONFIG);
+  power.set_fuel_gauge(&fg);
+  power.set_charge_limit_enabled(true);
+  STUB_FG_READS(fg, 60, FgFlags::CHG);
+  STUB_BMS_READS(bms, 41.0f, BmsChargingState::NotCharging, BmsPowerSource::UsbSdp);
+  uint8_t soc = 60;
+  bool valid = true;
+  ALLOW_CALL(fg, read_soc_percent(trompeloeil::_)).LR_SIDE_EFFECT(_1 = soc).LR_RETURN(valid);
+  {
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+  }
+
+  PowerService resumed(&bms, test_gpio_hal, DEFAULT_CONFIG, /*charge_enabled=*/false);
+  resumed.set_fuel_gauge(&fg);
+  resumed.set_charge_limit_enabled(true);
+  {
+    FORBID_CALL(bms, set_charge_enable(trompeloeil::_));
+    soc = 57;
+    resumed.poll_bms();
+    CHECK(resumed.charge_limit_paused());
+
+    valid = false;
+    CHECK(resumed.poll_bms().battery_percent_source == BatteryPercentSource::BatteryCharger);
+    CHECK(resumed.charge_limit_paused());
+
+    valid = true;
+    soc = BmsInvalid::SOC_PERCENT;
+    CHECK(resumed.poll_bms().battery_percent_source == BatteryPercentSource::BatteryCharger);
+    CHECK(resumed.charge_limit_paused());
+  }
+  soc = 55;
+  REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+  resumed.poll_bms();
+  CHECK_FALSE(resumed.charge_limit_paused());
+}
+
+TEST_CASE("charge-limit release never overrides thermal or manual charge inhibits",
+          "[PowerService][charge_limit]") {
+  invalidate_rtc_app_state_for_test();
+  MockBmsDevice bms;
+  MockFuelGaugeDevice fg;
+  PowerService power(&bms, test_gpio_hal, DEFAULT_CONFIG);
+  power.set_fuel_gauge(&fg);
+  power.set_charge_limit_enabled(true);
+  STUB_FG_READS(fg, 60, FgFlags::CHG);
+  STUB_BMS_READS(bms, 60.0f, BmsChargingState::NotCharging, BmsPowerSource::UsbSdp);
+  int16_t temperature = 50;
+  ALLOW_CALL(bms, read_telemetry(trompeloeil::_))
+      .LR_SIDE_EFFECT(_1.battery_voltage = 4.0f; _1.battery_temperature_c = temperature)
+      .RETURN(true);
+  {
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(false);
+    power.poll_bms();
+    CHECK_FALSE(power.charge_limit_paused()); // The command has not succeeded.
+  }
+  {
+    REQUIRE_CALL(bms, set_charge_enable(false)).RETURN(true);
+    power.poll_bms();
+    CHECK(power.charge_limit_paused());
+  }
+  {
+    FORBID_CALL(bms, set_charge_enable(trompeloeil::_));
+    temperature = 42;
+    power.poll_bms(); // Thermal recovery alone must not resume charging.
+    power.set_manual_charge_disabled(true);
+    power.set_charge_limit_enabled(false);
+    power.poll_bms(); // The manual hold still applies.
+    temperature = 46;
+    power.poll_bms();
+    power.set_manual_charge_disabled(false); // The thermal hold still applies.
+    temperature = 44;
+    power.poll_bms(); // Outside the recovery band.
+  }
+  temperature = 43;
+  REQUIRE_CALL(bms, set_charge_enable(true)).RETURN(true);
+  power.poll_bms();
+}
+
+TEST_CASE("charge-limit sleep checks keep the original measurement deadline",
+          "[PowerService][charge_limit][sleep]") {
+  invalidate_rtc_app_state_for_test();
+  MockBmsDevice bms;
+  ALLOW_CALL(bms, set_adc_enabled(false)).RETURN(true);
+  PowerService power(&bms, test_gpio_hal, DEFAULT_CONFIG);
+  power.enter_sleep(600000);
+  CHECK(PowerService::charge_check_deadline_ms() == 0);
+
+  power.set_charge_limit_enabled(true);
+  power.enter_sleep(600000);
+  const auto deadline = PowerService::charge_check_deadline_ms();
+  CHECK(deadline >= 600000);
+  power.enter_sleep(570000);
+  CHECK(PowerService::charge_check_deadline_ms() == deadline);
+
+  power.enter_sleep(30000);
+  CHECK(PowerService::charge_check_deadline_ms() == 0);
 }
 
 // ============================================================================

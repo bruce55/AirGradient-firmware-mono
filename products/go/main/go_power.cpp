@@ -112,21 +112,62 @@ static char *fmt_fg_flags(uint16_t flags, char *buf, size_t len) {
 
 RTC_DATA_ATTR static RtcAppState s_rtc_state;
 RTC_DATA_ATTR static bool s_rtc_state_valid = false;
+RTC_DATA_ATTR static bool s_charge_limit_latched = false;
+RTC_DATA_ATTR static bool s_charge_limit_thermal_block = false;
+RTC_DATA_ATTR static uint64_t s_charge_check_deadline_ms = 0;
 
 // ---------------------------------------------------------------------------
 // Construction
 // ---------------------------------------------------------------------------
 
-PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config)
-    : _bms(bms), _gpio(gpio), _config(config) {}
+PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config,
+                           bool charge_enabled)
+    : _bms(bms), _gpio(gpio), _config(config), _applied_charge_enabled(charge_enabled) {}
 
-void PowerService::set_bms(BmsDevice *bms) { _bms = bms; }
+void PowerService::set_bms(BmsDevice *bms, bool charge_enabled) {
+  _bms = bms;
+  _applied_charge_enabled = charge_enabled;
+}
 
 void PowerService::set_fuel_gauge(FuelGaugeDevice *fg) { _fg = fg; }
 
 // ---------------------------------------------------------------------------
 // BMS operations
 // ---------------------------------------------------------------------------
+
+void PowerService::set_charge_limit_enabled(bool enabled) {
+  if (_charge_limit_enabled == enabled) {
+    return;
+  }
+  _charge_limit_enabled = enabled;
+  _charge_limit_soc_valid = false;
+  _charge_limit_latched = enabled && s_charge_limit_latched;
+  _thermal_charge_disabled |= enabled && s_charge_limit_thermal_block;
+  if (!enabled) {
+    s_charge_limit_latched = false;
+    s_charge_limit_thermal_block = false;
+  }
+}
+
+bool PowerService::charge_limit_inhibits_charging() const {
+  return _charge_limit_enabled && (_charge_limit_latched || !_charge_limit_soc_valid);
+}
+
+bool PowerService::charge_limit_paused() const {
+  return charge_limit_inhibits_charging() && _applied_charge_enabled == false;
+}
+
+void PowerService::reconcile_charging() {
+  const bool enable =
+      !_manual_charge_disabled && !_thermal_charge_disabled && !charge_limit_inhibits_charging();
+  if (_bms != nullptr && _applied_charge_enabled != enable) {
+    if (_bms->set_charge_enable(enable)) {
+      _applied_charge_enabled = enable;
+    } else {
+      _applied_charge_enabled.reset();
+    }
+  }
+}
 
 PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
   PowerSnapshot status{};
@@ -152,7 +193,7 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
   bool fg_soc_ok = false;
   uint8_t fg_soc = BmsInvalid::SOC_PERCENT;
   if (_fg != nullptr && _fg->ready()) {
-    fg_soc_ok = _fg->read_soc_percent(fg_soc);
+    fg_soc_ok = _fg->read_soc_percent(fg_soc) && fg_soc <= 100;
     if (fg_soc_ok) {
       status.fg_soc_percent = fg_soc;
     }
@@ -250,9 +291,7 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
   if (!battery_temperature_valid) {
     if (!_thermal_charge_disabled) {
       AG_LOGW(TAG, "battery temperature invalid -> disable charging");
-      if (_bms != nullptr && _bms->set_charge_enable(false)) {
-        _thermal_charge_disabled = true;
-      }
+      _thermal_charge_disabled = true;
     }
   } else {
     const int16_t batt_temp = telemetry.battery_temperature_c;
@@ -268,27 +307,33 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
               "battery temperature %d°C outside discharge range %d-%d°C -> requesting "
               "ship mode",
               batt_temp, DISCHARGE_MIN_TEMPERATURE_C, DISCHARGE_MAX_TEMPERATURE_C);
-      if (!_thermal_charge_disabled) {
-        if (_bms != nullptr && _bms->set_charge_enable(false)) {
-          _thermal_charge_disabled = true;
-        }
-      }
       status.ship_mode_request = batt_temp < DISCHARGE_MIN_TEMPERATURE_C
                                      ? ShipModeRequest::UnderTemperature
                                      : ShipModeRequest::OverTemperature;
-    } else if (!charge_allowed && !_thermal_charge_disabled) {
+    }
+    if (!charge_allowed && !_thermal_charge_disabled) {
       AG_LOGW(TAG, "battery temperature %d°C outside charge range %d-%d°C -> disable charging",
               batt_temp, CHARGE_MIN_TEMPERATURE_C, CHARGE_MAX_TEMPERATURE_C);
-      if (_bms != nullptr && _bms->set_charge_enable(false)) {
-        _thermal_charge_disabled = true;
-      }
+      _thermal_charge_disabled = true;
     } else if (charge_recovery_allowed && _thermal_charge_disabled) {
       AG_LOGI(TAG, "battery temperature recovered to %d°C", batt_temp);
-      if (_manual_charge_disabled || (_bms != nullptr && _bms->set_charge_enable(true))) {
-        _thermal_charge_disabled = false;
-      }
+      _thermal_charge_disabled = false;
     }
   }
+
+  if (_charge_limit_enabled) {
+    // A voltage-curve estimate changes under load and charging; only the
+    // fuel gauge can release this inhibit. Keep the latch across bad reads.
+    _charge_limit_soc_valid = fg_soc_ok;
+    if (fg_soc_ok && fg_soc >= CHARGE_STOP_PERCENT) {
+      _charge_limit_latched = true;
+    } else if (fg_soc_ok && fg_soc <= CHARGE_RESUME_PERCENT) {
+      _charge_limit_latched = false;
+    }
+    s_charge_limit_latched = _charge_limit_latched;
+    s_charge_limit_thermal_block = _thermal_charge_disabled;
+  }
+  reconcile_charging();
 
   return status;
 }
@@ -372,9 +417,7 @@ bool PowerService::set_charge_current_ma(uint16_t current_ma) {
 
 void PowerService::set_manual_charge_disabled(bool disabled) {
   _manual_charge_disabled = disabled;
-  if (_bms != nullptr) {
-    _bms->set_charge_enable(!disabled && !_thermal_charge_disabled);
-  }
+  reconcile_charging();
 }
 
 bool PowerService::set_chemistry_4v2() {
@@ -691,7 +734,25 @@ void PowerService::set_pm_power(bool on) {
 // Sleep entry — platform-specific, guarded by #ifndef TEST_HOST
 // ---------------------------------------------------------------------------
 
+uint64_t PowerService::charge_check_deadline_ms() { return s_charge_check_deadline_ms; }
+
+void PowerService::clear_charge_check_deadline() { s_charge_check_deadline_ms = 0; }
+
 void PowerService::enter_sleep(uint32_t sleep_duration_ms) {
+  [[maybe_unused]] uint32_t timer_ms = sleep_duration_ms;
+  if (_charge_limit_enabled && !(_charge_limit_latched && charge_limit_paused()) &&
+      sleep_duration_ms > CHARGE_CHECK_INTERVAL_MS) {
+    // EN_CHG persists through deep sleep and USB may be plugged in while
+    // asleep. Bound the interval between charge polls separately from the
+    // (potentially one-hour) sensor interval. Once capped with charging
+    // disabled, the regular sensor wake is enough to check for a refill.
+    timer_ms = CHARGE_CHECK_INTERVAL_MS;
+    if (s_charge_check_deadline_ms == 0) {
+      s_charge_check_deadline_ms = RTOS::get_retained_time_ms() + sleep_duration_ms;
+    }
+  } else {
+    clear_charge_check_deadline();
+  }
   // No more telemetry is needed until wake. Driver init / the next telemetry
   // read enables conversions again; charging and the power path stay active.
   if (_bms != nullptr && !_bms->set_adc_enabled(false)) {
@@ -708,7 +769,7 @@ void PowerService::enter_sleep(uint32_t sleep_duration_ms) {
   }
 
   AG_LOGI(TAG, "enter_sleep: entering deep sleep for %" PRIu32 " ms", sleep_duration_ms);
-  configure_wake_sources(sleep_duration_ms);
+  configure_wake_sources(timer_ms);
   esp_deep_sleep_start();
   // Does not return — CPU reboots on wake.
 #endif
@@ -802,5 +863,10 @@ RtcAppState load_rtc_app_state() {
 }
 
 #ifdef TEST_HOST
-void invalidate_rtc_app_state_for_test() { s_rtc_state_valid = false; }
+void invalidate_rtc_app_state_for_test() {
+  s_rtc_state_valid = false;
+  s_charge_limit_latched = false;
+  s_charge_limit_thermal_block = false;
+  s_charge_check_deadline_ms = 0;
+}
 #endif

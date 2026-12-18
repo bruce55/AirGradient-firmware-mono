@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "rev": "f6e2087",
+  "rev": "071ea12",
   "product": {
     "slug": "airgradient-go",
     "name": "AirGradient Go",
@@ -1039,6 +1039,41 @@
         "products/go/docs/power_management.md",
         "products/go/docs/ui_manager.md",
         "products/go/docs/orchestrator.md#timer-management"
+      ]
+    },
+    {
+      "id": "go.power.usb-charge-limit",
+      "title": "The charge limit stops charging while Go keeps measuring on USB",
+      "objective": "Verify that Go can stop and resume battery charging without interrupting normal measurements or removing USB power.",
+      "category": "Power",
+      "sub_category": "USB",
+      "applicability": [
+        "V1",
+        "V2"
+      ],
+      "setup": [
+        "Battery charge is between 55% and 59%, with the battery at room temperature.",
+        "A USB power source and the AirGradient logging tool are available."
+      ],
+      "steps": [
+        {
+          "action": "Enable the 60% charge limit in Settings > Operations, connect USB power and return Home. In the AirGradient logging tool, observe the fuel gauge and charger until the gauge first reports 60%, allowing up to one hour.",
+          "expected_result": "The battery initially charges. When the gauge reaches 60%, charging becomes inactive while external power stays connected."
+        },
+        {
+          "action": "Keep USB connected for two additional minutes. Observe Home and the charger status.",
+          "expected_result": "PM2.5 and CO2 readings continue updating. There is no reboot and the charger does not repeatedly switch on and off near the limit."
+        },
+        {
+          "action": "Disable the charge limit without unplugging USB. Return Home and observe the charger for up to one minute.",
+          "expected_result": "Battery charging resumes and the charging indicator returns. PM2.5 and CO2 readings continue updating."
+        }
+      ],
+      "cleanup": [
+        "Leave the charge limit disabled and disconnect USB."
+      ],
+      "references": [
+        "products/go/docs/power_management.md"
       ]
     },
     {

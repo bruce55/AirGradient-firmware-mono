@@ -25,6 +25,7 @@ struct GoSettings {
 
   // --- Device behavior ---
   bool log_measurements = false;
+  bool charge_limit_enabled = false;
   bool wifi_enabled = false;
   int auto_lock_seconds = 10; // 0 = auto-lock disabled
 

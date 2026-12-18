@@ -64,6 +64,7 @@ constexpr const char *KEY_IDLE_INTERVAL_SECONDS = "es_mi";
 constexpr const char *KEY_GPS_MODE = "gpm";
 constexpr const char *KEY_LOG_MEASUREMENTS = "log_m";
 constexpr const char *KEY_WIFI_ENABLED = "wifi";
+constexpr const char *KEY_CHARGE_LIMIT_ENABLED = "chg_lim";
 constexpr const char *KEY_USE_FAHRENHEIT = "uf";
 constexpr const char *KEY_USE_FEET = "auf";
 constexpr const char *KEY_PM_USE_USAQI = "pmu";
@@ -261,6 +262,11 @@ GoSettings load_go_settings(ConfigStore &store) {
     settings.wifi_enabled = wifi_enabled;
   }
 
+  bool charge_limit_enabled = false;
+  if (store.get_bool(KEY_CHARGE_LIMIT_ENABLED, charge_limit_enabled) == ConfigStoreResult::OK) {
+    settings.charge_limit_enabled = charge_limit_enabled;
+  }
+
   bool use_fahrenheit = false;
   if (store.get_bool(KEY_USE_FAHRENHEIT, use_fahrenheit) == ConfigStoreResult::OK) {
     settings.use_fahrenheit = use_fahrenheit;
@@ -380,6 +386,7 @@ bool GoSettings::equals(const GoSettings &other) const {
          pm_use_usaqi == other.pm_use_usaqi && pinned_chart == other.pinned_chart &&
          log_measurements == other.log_measurements && gps_mode == other.gps_mode &&
          wifi_enabled == other.wifi_enabled && auto_lock_seconds == other.auto_lock_seconds &&
+         charge_limit_enabled == other.charge_limit_enabled &&
          back_led_brightness == other.back_led_brightness &&
          back_led_indicator == other.back_led_indicator &&
          touch_led_intensity == other.touch_led_intensity &&
@@ -473,6 +480,11 @@ bool save_go_settings(ConfigStore &store, const GoSettings &settings) {
   }
 
   if (store.set_bool(KEY_WIFI_ENABLED, settings.wifi_enabled) != ConfigStoreResult::OK) {
+    return false;
+  }
+
+  if (store.set_bool(KEY_CHARGE_LIMIT_ENABLED, settings.charge_limit_enabled) !=
+      ConfigStoreResult::OK) {
     return false;
   }
 
@@ -656,7 +668,7 @@ void print_settings(const GoSettings &settings) {
       "led: back=%d indicator=%d touch=%d | buzzer=%s | "
       "local_server=%s disable_cloud=%s config_control=%d co2_abc_days=%d "
       "tvoc_learning_offset=%d nox_learning_offset=%d static_ip=%s "
-      "onboarding_done=%s **",
+      "onboarding_done=%s charge_limit=%s **",
       settings.tracking_interval_seconds, settings.idle_interval_seconds, settings.gps_mode,
       settings.wifi_enabled, settings.auto_lock_seconds, static_cast<int>(settings.pinned_chart),
       settings.use_fahrenheit ? "true" : "false", settings.use_feet ? "true" : "false",
@@ -665,7 +677,8 @@ void print_settings(const GoSettings &settings) {
       settings.buzzer_enabled ? "on" : "off", settings.local_server_enabled ? "on" : "off",
       settings.disable_cloud ? "true" : "false", static_cast<int>(settings.configuration_control),
       settings.co2_abc_days, settings.tvoc_learning_offset, settings.nox_learning_offset,
-      settings.static_ip.ip != 0 ? "set" : "dhcp", settings.onboarding_done ? "true" : "false");
+      settings.static_ip.ip != 0 ? "set" : "dhcp", settings.onboarding_done ? "true" : "false",
+      settings.charge_limit_enabled ? "60%" : "off");
   AG_LOGI(TAG,
           "** corrections | pm_alg=%d pm_scale=%.6f pm_intercept=%.6f "
           "temp_alg=%d temp_scale=%.6f temp_intercept=%.6f "

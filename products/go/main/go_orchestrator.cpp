@@ -339,6 +339,7 @@ void Orchestrator::init(WakeCause cause, const BootHandoff &handoff) {
     _sensors.rebase(handoff.measurement_started_ms);
   }
 
+  _svc.power_service.set_charge_limit_enabled(_settings.charge_limit_enabled);
   _latest_power =
       _svc.power_service.poll_bms(_first_measurement_done && !_raw_measures.pm_a.is_pm_25_valid());
   if (_latest_power.ship_mode_request == ShipModeRequest::OverTemperature ||
@@ -473,11 +474,12 @@ uint32_t Orchestrator::compute_queue_timeout_ms() const {
   next = std::min(next, _tracking.time_until_expiry_ms());
   next = std::min(next, _sensors.next_timeout_ms(now, sensor_policy()));
 
-  if (!_provisioning_sensitive_services_paused) {
-    // BMS full-telemetry deadline
-    uint32_t bms_remaining = until((_last_bms_poll_ms + BMS_POLL_INTERVAL_MS));
+  if (!_provisioning_sensitive_services_paused || _settings.charge_limit_enabled) {
+    // The charge limit still needs SOC samples during Wi-Fi setup.
+    uint32_t bms_remaining = until(_last_bms_poll_ms + BMS_POLL_INTERVAL_MS);
     next = std::min(next, bms_remaining);
-
+  }
+  if (!_provisioning_sensitive_services_paused) {
     // BMS fast charging-status deadline
     uint32_t bms_status_remaining = until((_last_bms_status_poll_ms + BMS_STATUS_POLL_INTERVAL_MS));
     next = std::min(next, bms_status_remaining);
@@ -610,12 +612,12 @@ void Orchestrator::check_timers() {
 
   _sensors.check_timers(now, sensor_policy());
 
-  if (!_provisioning_sensitive_services_paused) {
-    // --- BMS full telemetry timer ---
-    if ((now - _last_bms_poll_ms) >= BMS_POLL_INTERVAL_MS) {
-      on_bms_timer();
-    }
+  if ((!_provisioning_sensitive_services_paused || _settings.charge_limit_enabled) &&
+      (now - _last_bms_poll_ms) >= BMS_POLL_INTERVAL_MS) {
+    on_bms_timer();
+  }
 
+  if (!_provisioning_sensitive_services_paused) {
     // --- BMS fast charging-status timer (between full polls) ---
     if ((now - _last_bms_status_poll_ms) >= BMS_STATUS_POLL_INTERVAL_MS) {
       on_bms_status_timer();
@@ -2288,6 +2290,14 @@ void Orchestrator::apply_settings_runtime_delta(const GoSettings &previous_setti
   }
   // Rendering reads UI-owned display preferences.
   _svc.ui_manager.sync_settings(_settings);
+
+  if (previous_settings.charge_limit_enabled != _settings.charge_limit_enabled) {
+    _svc.power_service.set_charge_limit_enabled(_settings.charge_limit_enabled);
+    on_bms_timer(); // Reconcile the persisted change with a fresh SOC/temperature.
+    if (_shutting_down) {
+      return;
+    }
+  }
 
   if (!previous_settings.onboarding_done && _settings.onboarding_done && !_manufacturing_mode) {
     _svc.serial_command.stop_receiving();

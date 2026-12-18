@@ -150,7 +150,10 @@ void wait_for_warmup(PowerService &power, FastPathWifiScan &scan,
   }
 }
 
-Screen charging_screen(const BmsStatus &status, Screen current) {
+Screen charging_screen(const BmsStatus &status, Screen current, bool limit_paused) {
+  if (limit_paused) {
+    return Screen::ShutdownChargePaused;
+  }
   if (!status.is_charging_state_valid()) {
     return current;
   }
@@ -199,9 +202,9 @@ WifiService::Config make_wifi_service_config(const StationaryStrings &s, const c
 
 GoApp::GoApp(GoBoard &board) : _board(board) {}
 
-bool GoApp::init_bms_with_retry() {
+bool GoApp::init_bms_with_retry(bool charge_enabled) {
   for (uint8_t attempt = 1; attempt <= BMS_INIT_MAX_ATTEMPTS; ++attempt) {
-    if (_board.init_bms()) {
+    if (_board.init_bms(charge_enabled)) {
       return true;
     }
 
@@ -253,6 +256,19 @@ void GoApp::run() {
 
   WakeCause cause = PowerService::get_wake_cause();
   RtcAppState state = load_rtc_app_state();
+  const uint64_t sensor_deadline_ms = PowerService::charge_check_deadline_ms();
+  if (sensor_deadline_ms != 0 && PowerService::is_fast_path_wake(cause, state) &&
+      _board.load_settings().charge_limit_enabled) {
+    bool wake_for_button = false;
+    if (run_charge_check_wake(sensor_deadline_ms, wake_for_button)) {
+      return;
+    }
+    if (wake_for_button) {
+      cause = WakeCause::Button;
+    }
+  }
+  PowerService::clear_charge_check_deadline();
+
   BmsStatus charging_status{};
   const bool charging_only_eligible =
       detect_charging_only_boot(charging_status, state.has_flag(RtcAppFlag::ChargingOnlyRequested));
@@ -301,7 +317,7 @@ bool GoApp::detect_charging_only_boot(BmsStatus &status, bool requested) {
   }
 
   _board.init_buses();
-  if (init_bms_with_retry()) {
+  if (init_bms_with_retry(!_board.load_settings().charge_limit_enabled)) {
     auto *bms = _board.bms();
     for (uint8_t attempt = 0; bms != nullptr && attempt < CHARGING_BOOT_STATUS_ATTEMPTS;
          ++attempt) {
@@ -324,6 +340,16 @@ void GoApp::run_charging_only(const BmsStatus &initial_status) {
   _board.init_fuel_gauge();
   auto &power = _board.power();
   power.set_pm_power(false);
+  const bool limit_enabled = _board.load_settings().charge_limit_enabled;
+  power.set_charge_limit_enabled(limit_enabled);
+  BmsStatus boot_status = initial_status;
+  if (limit_enabled) {
+    power.poll_bms();
+    BmsStatus refreshed{};
+    if (power.poll_status(refreshed)) {
+      boot_status = refreshed;
+    }
+  }
 
   RtcAppState state{};
   prepare_gps_for_sleep(state);
@@ -332,7 +358,8 @@ void GoApp::run_charging_only(const BmsStatus &initial_status) {
   _board.init_spi();
   auto &display = _board.display();
   DisplayValues values{};
-  values.screen = charging_screen(initial_status, Screen::ShutdownCharging);
+  values.screen =
+      charging_screen(boot_status, Screen::ShutdownCharging, power.charge_limit_paused());
   display.init(values);
   display.flush();
   display.stop();
@@ -349,11 +376,17 @@ void GoApp::run_charging_only(const BmsStatus &initial_status) {
     }
 
     BmsStatus status{};
-    if (!power.poll_status(status) || !status.is_power_source_valid()) {
+    if (limit_enabled) {
+      status = power.poll_bms().charger_status;
+    } else if (!power.poll_status(status)) {
+      continue;
+    }
+    if (!status.is_power_source_valid()) {
       continue; // A failed read is not evidence of an unplug.
     }
     if (bms_power_source_has_external_input(status.power_source)) {
-      const Screen next_screen = charging_screen(status, values.screen);
+      const Screen next_screen =
+          charging_screen(status, values.screen, power.charge_limit_paused());
       if (next_screen != values.screen) {
         values.screen = next_screen;
         display.update_sync(values);
@@ -439,6 +472,43 @@ bool GoApp::prepare_gps_for_sleep(RtcAppState &state, bool probe_receiver) {
   return false;
 }
 
+bool GoApp::run_charge_check_wake(uint64_t sensor_deadline_ms, bool &wake_for_button) {
+  if (RTOS::get_retained_time_ms() >= sensor_deadline_ms) {
+    return false;
+  }
+  AG_LOGI(TAG, "timer wake: checking charge limit before next sensor cycle");
+  volatile bool button_pressed = false;
+  _board.install_button_isr(PIN_BUTTON_POWER, &button_pressed);
+  _board.ulp_stop();
+  _board.init_buses();
+  _board.init_fuel_gauge();
+  init_bms_with_retry(/*charge_enabled=*/false);
+  _board.release_gpio_holds();
+
+  auto &power = _board.power();
+  power.set_charge_limit_enabled(true);
+  const auto snapshot = power.poll_bms();
+  const uint64_t now_ms = RTOS::get_retained_time_ms();
+  // Let the normal path handle a button press, due sample, or shutdown warning.
+  if (button_pressed || snapshot.ship_mode_request != ShipModeRequest::None ||
+      now_ms >= sensor_deadline_ms) {
+    _board.remove_button_isr(PIN_BUTTON_POWER);
+    wake_for_button = button_pressed;
+    return false;
+  }
+
+  power.set_pm_power(false);
+  _board.ulp_start();
+  _board.remove_button_isr(PIN_BUTTON_POWER);
+  if (button_pressed) {
+    _board.ulp_stop();
+    wake_for_button = true;
+    return false;
+  }
+  power.enter_sleep(static_cast<uint32_t>(sensor_deadline_ms - now_ms));
+  return true; // Only reached in host tests.
+}
+
 void GoApp::run_fast_path(const RtcAppState &state) {
   AG_LOGI(TAG, "run_fast_path: entering fast-path boot (sensors_warm=%d)",
           state.has_flag(RtcAppFlag::SensorsWarm));
@@ -487,7 +557,7 @@ void GoApp::run_fast_path(const RtcAppState &state) {
   _board.power().save_state(save);
 
   if (result.outcome == FastPathResult::Outcome::Promote && _board.bms() == nullptr &&
-      !init_bms_with_retry()) {
+      !init_bms_with_retry(!_board.load_settings().charge_limit_enabled)) {
     AG_LOGE(TAG, "BMS unavailable during fast-path promotion; restarting");
     _board.restart();
     return;
@@ -516,11 +586,12 @@ GoApp::FastPathResult GoApp::execute_fast_path(const RtcAppState &state,
   // --- Core init (NVS must be ready before load_settings) ---
   _board.init_core();
   _board.init_fuel_gauge();
-  if (!init_bms_with_retry()) {
+  GoSettings settings = _board.load_settings();
+  if (!init_bms_with_retry(!settings.charge_limit_enabled)) {
     AG_LOGW(TAG, "fast-path continuing without BMS");
   }
   _board.release_gpio_holds();
-  GoSettings settings = _board.load_settings();
+  _board.power().set_charge_limit_enabled(settings.charge_limit_enabled);
   FastPathWifiScan wifi_scan;
   if (settings.wifi_enabled && !button_pressed && _board.wifi_manager().has_saved_networks()) {
     wifi_scan.manager = &_board.wifi_manager();
@@ -821,15 +892,14 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
 
   _board.init_core();
   _board.init_fuel_gauge();
-  if (!init_bms_with_retry()) {
+  GoSettings settings = _board.load_settings();
+  if (!init_bms_with_retry(!settings.charge_limit_enabled)) {
     AG_LOGE(TAG, "BMS unavailable during button wake; restarting");
     _board.restart();
     return;
   }
   _board.release_gpio_holds();
   _board.power().set_pm_power(true);
-
-  GoSettings settings = _board.load_settings();
 
   SensorManager &sm = _board.sensors();
 
@@ -1036,15 +1106,14 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
   // --- Complete any missing core init (idempotent) ---
   _board.init_core();
   _board.init_fuel_gauge();
-  if (!init_bms_with_retry()) {
+  GoSettings settings = _board.load_settings();
+  if (!init_bms_with_retry(!settings.charge_limit_enabled)) {
     AG_LOGE(TAG, "BMS unavailable during interactive boot; restarting");
     _board.restart();
     return;
   }
   _board.release_gpio_holds();
   _board.power().set_pm_power(true);
-
-  GoSettings settings = _board.load_settings();
 
   // --- LED boot animation (fire early so it feels immediate) ---
   LedService &led = _board.led_service();

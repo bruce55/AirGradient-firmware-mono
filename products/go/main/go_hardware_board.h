@@ -29,7 +29,7 @@ public:
   void init_buses() override;
   void init_spi() override;
   void init_fuel_gauge() override;
-  bool init_bms() override;
+  bool init_bms(bool charge_enabled = true) override;
   void init_wifi_subsystem() override;
   void init_core() override;
 
@@ -81,6 +81,7 @@ private:
   bool _buses_ready = false;
   bool _spi_ready = false;
   bool _bms_init_attempted = false;
+  bool _bms_initial_charge_enabled = true;
   bool _fuel_gauge_init_attempted = false;
   bool _power_ready = false;
   bool _wifi_inited = false;

@@ -493,7 +493,7 @@ public:
   void init_buses() override {}
   void init_spi() override {}
   void init_fuel_gauge() override {}
-  bool init_bms() override { return true; }
+  bool init_bms(bool /*charge_enabled*/) override { return true; }
   void init_wifi_subsystem() override { ++init_wifi_subsystem_calls; }
   void init_core() override {}
 

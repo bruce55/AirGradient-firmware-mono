@@ -52,6 +52,8 @@ static constexpr uint8_t TOUCH_LED_COUNT = 3;
 static const char *const BUZZER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t BUZZER_COUNT = 2;
 
+static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "60%"};
+
 static const char *const LOCAL_SERVER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t LOCAL_SERVER_COUNT = 2;
 
@@ -285,6 +287,7 @@ UIActionResult UIManager::handle_input(InputSource source, InputType type) {
   case Screen::ShutdownUser:
   case Screen::ShutdownCharging:
   case Screen::ShutdownCharged:
+  case Screen::ShutdownChargePaused:
   case Screen::ShutdownDischarge:
   case Screen::ShutdownTemperature:
   case Screen::ShutdownTemperatureLow:
@@ -379,6 +382,7 @@ DisplayValues UIManager::build_values(const BuildContext &ctx) const {
   case Screen::ShutdownUser:
   case Screen::ShutdownCharging:
   case Screen::ShutdownCharged:
+  case Screen::ShutdownChargePaused:
   case Screen::ShutdownDischarge:
   case Screen::ShutdownTemperature:
   case Screen::ShutdownTemperatureLow:
@@ -547,6 +551,7 @@ void UIManager::sync_settings(const GoSettings &s) {
   _setting_tracking_interval_seconds = s.tracking_interval_seconds;
   _setting_idle_interval_seconds = s.idle_interval_seconds;
   _setting_log_measurements = s.log_measurements;
+  _setting_charge_limit = s.charge_limit_enabled;
   _setting_wifi = s.wifi_enabled;
 
   if (_screen == Screen::SettingsChoice && (_editing_setting_id == SettingId::IdleInterval ||
@@ -607,6 +612,7 @@ void UIManager::apply_to_settings(GoSettings &settings) const {
   }
 
   settings.log_measurements = _setting_log_measurements;
+  settings.charge_limit_enabled = _setting_charge_limit;
   settings.wifi_enabled = _setting_wifi;
 
   // Auto-lock: index 0=Off(0s), 1=10s, 2=30s, 3=60s
@@ -992,10 +998,10 @@ void UIManager::browse_metric(int delta) {
 
 const UIManager::SettingId *UIManager::group_items(Screen screen, uint8_t &count) const {
   static constexpr SettingId WIFI[] = {SettingId::Wifi, SettingId::LocalServer};
-  static constexpr SettingId OPERATIONS[] = {SettingId::IdleInterval,   SettingId::TrackingInterval,
-                                             SettingId::GpsMode,        SettingId::AutoLock,
-                                             SettingId::Co2Calibration, SettingId::Buzzer,
-                                             SettingId::LogMeasurements};
+  static constexpr SettingId OPERATIONS[] = {
+      SettingId::IdleInterval,    SettingId::TrackingInterval, SettingId::GpsMode,
+      SettingId::AutoLock,        SettingId::Co2Calibration,   SettingId::Buzzer,
+      SettingId::LogMeasurements, SettingId::ChargeLimit};
   static constexpr SettingId DISPLAY_TOUCH[] = {
       SettingId::PinnedChart,      SettingId::Units,
       SettingId::AltitudeUnit,     SettingId::PmDisplay,
@@ -1046,6 +1052,7 @@ uint8_t UIManager::setting_option_count(SettingId setting_id) const {
   case SettingId::GpsMode:
     return GPS_MODE_COUNT;
   case SettingId::LogMeasurements:
+  case SettingId::ChargeLimit:
   case SettingId::Wifi:
     return 2;
   case SettingId::AutoLock:
@@ -1087,6 +1094,8 @@ uint8_t UIManager::setting_current_option(SettingId setting_id) const {
     return _setting_gps_mode;
   case SettingId::LogMeasurements:
     return _setting_log_measurements;
+  case SettingId::ChargeLimit:
+    return _setting_charge_limit;
   case SettingId::Wifi:
     return _setting_wifi;
   case SettingId::AutoLock:
@@ -1147,6 +1156,9 @@ void UIManager::apply_setting_choice(uint8_t option_index) {
     break;
   case SettingId::LogMeasurements:
     _setting_log_measurements = option_index != 0;
+    break;
+  case SettingId::ChargeLimit:
+    _setting_charge_limit = option_index != 0;
     break;
   case SettingId::Wifi:
     _setting_wifi = option_index != 0;
@@ -1933,6 +1945,10 @@ void UIManager::populate_settings_group_rows(DisplayValues &v) const {
       (void)snprintf(label, sizeof(label), "Log Measurement %s",
                      _setting_log_measurements ? "On" : "Off");
       break;
+    case SettingId::ChargeLimit:
+      (void)snprintf(label, sizeof(label), "Charge limit: %s",
+                     CHARGE_LIMIT_OPTIONS[_setting_charge_limit]);
+      break;
     case SettingId::GpsMode: {
       // Keep the longest summary within the 19-character list-row width.
       static const char *const GPS_SUMMARIES[] = {"Always Off", "When tracking"};
@@ -2003,6 +2019,9 @@ void UIManager::populate_settings_choice_rows(DisplayValues &v) const {
     break;
   case SettingId::GpsMode:
     options = GPS_MODE_OPTIONS;
+    break;
+  case SettingId::ChargeLimit:
+    options = CHARGE_LIMIT_OPTIONS;
     break;
   case SettingId::LogMeasurements:
   case SettingId::Wifi:

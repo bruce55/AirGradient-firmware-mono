@@ -830,10 +830,13 @@ bool StorageService::clear_routes() {
 // PowerService stubs
 // ============================================================================
 
-PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config)
+PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config,
+                           bool /*charge_enabled*/)
     : _bms(bms), _gpio(gpio), _config(config) {}
 
-void PowerService::set_bms(BmsDevice *bms) { _bms = bms; }
+void PowerService::set_bms(BmsDevice *bms, bool /*charge_enabled*/) { _bms = bms; }
+
+void PowerService::set_charge_limit_enabled(bool enabled) { _charge_limit_enabled = enabled; }
 
 void PowerService::set_fuel_gauge(FuelGaugeDevice * /*fg*/) {}
 

@@ -52,6 +52,8 @@ enum class Screen : uint8_t {
   ShutdownCharging,  ///< USB-powered cold boot; application remains off
   ShutdownCharged,   ///< Charging-only mode; charger reports charge complete
   TrackingStatus,    ///< Read-only current-session and GPS details
+
+  ShutdownChargePaused, ///< Charging-only mode; the 60% limit pauses charging
 };
 
 inline constexpr uint8_t MAX_LIST_ROWS = 10;

@@ -101,8 +101,9 @@ struct GoBoard {
   virtual void init_fuel_gauge() = 0;
 
   /// Initialize the BMS driver (requires buses). Returns true when the
-  /// charger is available. A failed call may be retried.
-  virtual bool init_bms() = 0;
+  /// charger is available. A failed call may be retried. The initial charge
+  /// enable state is used only when initializing a new driver.
+  virtual bool init_bms(bool charge_enabled = true) = 0;
 
   /// Initialise the Wi-Fi subsystem (NVS, netif, event loop, esp_wifi_init,
   /// event handlers, single-shot timers).  Idempotent.  **Not** called by

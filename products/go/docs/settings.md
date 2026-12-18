@@ -57,6 +57,12 @@ See [`go_settings.h`](../main/go_settings.h) for full signatures.
 | `touch_led_intensity` | `"tlb"` | `int` (stored) / `TouchLedIntensity` (in struct) | `Off` (0) | 0 .. 2 | Touch feedback LED intensity: Off / Dim / Bright |
 | `buzzer_enabled` | `"bv"` | `bool` | `false` | — | Enable ordinary audible feedback; diagnostics can temporarily override it |
 
+### Power Preference
+
+| Field | NVS Key | Type | Default | Valid Range | Notes |
+|---|---|---|---|---|---|
+| `charge_limit_enabled` | `"chg_lim"` | `bool` | `false` | — | Settings > Operations > Charge limit. Select Off or 60%; editable only on the device. See [charge limit](power_management.md#optional-60-charge-limit). |
+
 ### GPS and Connectivity Preferences
 
 | Field | NVS Key | Type | Default | Valid Range | Notes |

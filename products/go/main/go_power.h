@@ -15,10 +15,12 @@
 
 #include "airgradient_gpio.h"
 #include "go_settings.h"
+
 #include "go_types.h"
 #include "hal/bms_device.h"
 
 #include <cstdint>
+#include <optional>
 
 class FuelGaugeDevice;
 
@@ -191,11 +193,13 @@ public:
   /// @param bms     Optional BMS device. A non-null device must outlive this service.
   /// @param gpio    GPIO HAL function-pointer table.
   /// @param config  Runtime configuration (wake pins, sleep threshold).
-  PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config);
+  /// @param charge_enabled  Initial charger enable state established by the BSP.
+  PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config,
+               bool charge_enabled = true);
 
   /// Attach a BMS that became available after this service was constructed.
   /// Non-owning: the BMS must outlive PowerService.
-  void set_bms(BmsDevice *bms);
+  void set_bms(BmsDevice *bms, bool charge_enabled = true);
 
   /// Attach an already-initialised fuel gauge for runtime use.
   /// Non-owning: the fuel gauge must outlive PowerService.
@@ -216,6 +220,18 @@ public:
   ///   otherwise.  Default false preserves the cheap-poll behavior for
   ///   call sites that don't track PM validity.
   PowerSnapshot poll_bms(bool pm_invalid_hint = false);
+
+  /// Select the user charge policy. The next full poll reconciles it with
+  /// fresh SOC and temperature. Leave off on the factory-learning path.
+  void set_charge_limit_enabled(bool enabled);
+
+  /// True while the cap is holding charging off or waiting for a valid SOC.
+  bool charge_limit_paused() const;
+
+  /// An intermediate timer wake needs only a charge poll; the next sensor
+  /// cycle is still due at this retained-clock deadline (0 if not pending).
+  static uint64_t charge_check_deadline_ms();
+  static void clear_charge_check_deadline();
 
   /// Factory-learning poll: a normal poll_bms() plus the learning-only fields
   /// (packed fg_learning_flags incl. the extra CONTROL_STATUS read,
@@ -423,6 +439,11 @@ public:
   static constexpr float EDV_SHIP_THRESHOLD_V = 2.9f;
   static constexpr int EDV_SHIP_DEBOUNCE_SAMPLES = 3;
 
+  // --- User charge limit ---
+  static constexpr uint8_t CHARGE_STOP_PERCENT = 60;
+  static constexpr uint8_t CHARGE_RESUME_PERCENT = 55;
+  static constexpr uint32_t CHARGE_CHECK_INTERVAL_MS = 30000;
+
   // --- Battery temperature thresholds ---
   static constexpr int16_t CHARGE_MIN_TEMPERATURE_C = 0;
   static constexpr int16_t CHARGE_MAX_TEMPERATURE_C = 45;
@@ -451,12 +472,20 @@ private:
   // --- Battery temperature state ---
 
   /// True while charging is held off because the battery temperature is
-  /// invalid or outside the charging range. Edge-triggered: only issue
-  /// set_charge_enable(false / true) on state transitions, not every poll.
+  /// invalid or outside the charging range. Recovery uses hysteresis.
   bool _thermal_charge_disabled = false;
 
   /// Explicit inhibit used by the learning workflow; survives thermal recovery.
   bool _manual_charge_disabled = false;
+  bool _charge_limit_enabled = false;
+  bool _charge_limit_soc_valid = false;
+  bool _charge_limit_latched = false;
+
+  // Hardware state is unknown after an unsuccessful command. All charge
+  // inhibits converge here, so lifting one cannot override another.
+  std::optional<bool> _applied_charge_enabled;
+  bool charge_limit_inhibits_charging() const;
+  void reconcile_charging();
 
   /// Log charger status, ADC telemetry, and FG telemetry for a single
   /// poll_bms() snapshot.  Pure side-effect (serial output); does not

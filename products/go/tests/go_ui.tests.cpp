@@ -154,7 +154,8 @@ TEST_CASE("UIManager: agreed menu hierarchy", "[UIManager][nav][redesign]") {
   open_row(ui, "Operations");
   auto values = ui.build_values(make_default_ctx());
   check_rows(ui, {"Exit", "Back", "Idle int. 5m", "Tracking int. 10s", "GPS: When tracking",
-                  "Auto Lock: 10s", "CO2 Calibration", "Buzzer: Off", "Log Measurement Off"});
+                  "Auto Lock: 10s", "CO2 Calibration", "Buzzer: Off", "Log Measurement Off",
+                  "Charge limit: Off"});
   double_press(ui);
   open_row(ui, "Display & Touch");
   check_rows(ui, {"Exit", "Back", "Pinned Chart", "Temperature Unit: C", "Altitude Unit: m",
@@ -276,6 +277,7 @@ TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav]
       {"Operations", "GPS:", "Always Off", Screen::Operations},
       {"Operations", "Buzzer:", "On", Screen::Operations},
       {"Operations", "Log Measurement", "On", Screen::Operations},
+      {"Operations", "Charge limit", "60%", Screen::Operations},
       {"Display & Touch", "PM Display:", "USAQI", Screen::DisplayTouch},
       {"Operations", "Auto Lock:", "60 Seconds", Screen::Operations},
 
@@ -303,6 +305,25 @@ TEST_CASE("UIManager: group choice returns and exit gestures", "[UIManager][nav]
       CHECK(ui.current_screen() == Screen::Home);
     }
   }
+}
+
+TEST_CASE("UIManager: charge limit can be enabled and turned off in Operations",
+          "[UIManager][settings][charge_limit]") {
+  UIManager ui(DEFAULT_UI_CONFIG);
+  GoSettings settings{};
+  go_to_group(ui, "Operations");
+  open_row(ui, "Charge limit: Off");
+  CHECK(open_row(ui, "60%").action == UIAction::SettingsChanged);
+  ui.apply_to_settings(settings);
+  CHECK(settings.charge_limit_enabled);
+
+  UIManager reloaded(DEFAULT_UI_CONFIG);
+  reloaded.sync_settings(settings);
+  go_to_group(reloaded, "Operations");
+  open_row(reloaded, "Charge limit: 60%");
+  CHECK(open_row(reloaded, "Off").action == UIAction::SettingsChanged);
+  reloaded.apply_to_settings(settings);
+  CHECK_FALSE(settings.charge_limit_enabled);
 }
 
 TEST_CASE("UIManager: Play Melody belongs to Hardware Test", "[UIManager][hwtest][melody]") {
@@ -481,7 +502,7 @@ TEST_CASE("UIManager: grouped menus wrap and return to their parent",
   };
   const MenuCase cases[] = {
       {nullptr, Screen::Settings, "Operations", "Clear Data", 9},
-      {"Operations", Screen::Operations, "Idle int.", "Log Measurement Off", 9},
+      {"Operations", Screen::Operations, "Idle int.", "Charge limit: Off", 10},
       {"Wi-Fi", Screen::WifiSettings, "Wi-Fi: Off", "Home Assistant: Off", 4},
       {"Display & Touch", Screen::DisplayTouch, "Pinned Chart", "Touch LED: Off", 9},
       {"Hardware Test", Screen::HardwareTest, "Peripheral Test", "Play Melody", 7},

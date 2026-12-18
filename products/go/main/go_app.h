@@ -18,6 +18,7 @@ private:
   // --- Boot paths ---
   bool detect_charging_only_boot(BmsStatus &status, bool requested = false);
   void run_charging_only(const BmsStatus &initial_status);
+  bool run_charge_check_wake(uint64_t sensor_deadline_ms, bool &wake_for_button);
   void run_fast_path(const RtcAppState &state);
   void run_button_wake_path(const RtcAppState &state);
   void run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff handoff,
@@ -29,7 +30,7 @@ private:
   void run_factory_learning_path(const RtcAppState &state);
 
   /// Try BMS initialization twice to recover transient communication failures.
-  bool init_bms_with_retry();
+  bool init_bms_with_retry(bool charge_enabled = true);
   bool prepare_gps_for_sleep(RtcAppState &state, bool probe_receiver = false);
 
   // --- Testable fast-path core ---

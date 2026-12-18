@@ -133,6 +133,9 @@ uint32_t route_point_count = 0;
 
 // --- PowerService ---
 bool bms_polled = false;
+bool charge_limit_enabled = false;
+bool charge_limit_paused = false;
+uint64_t charge_check_deadline = 0;
 int bms_poll_count = 0;
 bool state_saved = false;
 RtcAppState last_saved_state{};
@@ -282,6 +285,9 @@ void reset() {
   route_point_count = 0;
 
   bms_polled = false;
+  charge_limit_enabled = false;
+  charge_limit_paused = false;
+  charge_check_deadline = 0;
   bms_poll_count = 0;
   state_saved = false;
   last_saved_state = RtcAppState{};
@@ -677,10 +683,15 @@ uint32_t StorageService::used_kb() const { return 0; }
 // PowerService stubs
 // ============================================================================
 
-PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config)
+PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &config,
+                           bool /*charge_enabled*/)
     : _bms(bms), _gpio(gpio), _config(config) {}
 
-void PowerService::set_bms(BmsDevice *bms) { _bms = bms; }
+void PowerService::set_bms(BmsDevice *bms, bool /*charge_enabled*/) { _bms = bms; }
+
+void PowerService::set_charge_limit_enabled(bool enabled) {
+  test_spy::charge_limit_enabled = enabled;
+}
 
 void PowerService::set_fuel_gauge(FuelGaugeDevice * /*fg*/) {}
 
@@ -689,6 +700,10 @@ PowerSnapshot PowerService::poll_bms(bool /*pm_invalid_hint*/) {
   ++test_spy::bms_poll_count;
   return test_spy::snapshot_to_return;
 }
+
+bool PowerService::charge_limit_paused() const { return test_spy::charge_limit_paused; }
+uint64_t PowerService::charge_check_deadline_ms() { return test_spy::charge_check_deadline; }
+void PowerService::clear_charge_check_deadline() { test_spy::charge_check_deadline = 0; }
 
 bool PowerService::poll_charging_status(BmsChargingState &state) {
   state = test_spy::snapshot_to_return.charging_status;
