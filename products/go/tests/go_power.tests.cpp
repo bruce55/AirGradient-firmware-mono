@@ -32,6 +32,7 @@
 
 #include "go_board.h"
 #include "go_power.h"
+#include "fake_config_store.h"
 #include "go_display_refresh.h"
 #include "hal/fuel_gauge_device.h"
 #include "rtos.h"
@@ -2406,6 +2407,14 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
   power.set_fuel_gauge(&fg);
   power.set_charge_limit_enabled(true);
 
+  FakeConfigStore store;
+  GoDischargeHistory history(store, 1, false);
+  power.set_history(&history);
+  auto logged = [&](const char *text) {
+    char buf[GoDischargeHistory::JsonSize];
+    REQUIRE(history.json(buf, sizeof(buf)));
+    CHECK(std::string(buf).find(text) != std::string::npos);
+  };
   uint8_t soc = 85;
   uint16_t flags = 0;
   bool soc_ok = true;
@@ -2518,9 +2527,14 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     flags_ok = false;
     power.poll_bms();
     CHECK_FALSE(power.sink_active());
+    logged(R"("event":"refused","reason":"gauge_flags","mode":"auto")");
+    const auto writes = store.commit_count;
+    power.poll_bms();
+    CHECK(store.commit_count == writes);
     flags_ok = true;
     REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
     power.poll_bms();
+    logged(R"("event":"started","reason":"delay","mode":"auto")");
     REQUIRE(power.sink_active());
     REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
     SECTION("explicit stop blocks automatic renewal") { REQUIRE(power.stop_discharge_to_limit()); }
@@ -2535,6 +2549,8 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     SECTION("changing range stops the sink") { power.set_charge_limit_enabled(true, 40, true, 1); }
     power.poll_bms();
     CHECK_FALSE(power.sink_active());
+    logged(R"("event":"stopped")");
+    logged(R"("auto_blocked":true)");
     CHECK(power.auto_blocked());
   }
   SECTION("lost observation time cannot be counted toward a delay") {
@@ -2565,6 +2581,8 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     REQUIRE_CALL(bms, set_battery_discharge_lease(false)).IN_SEQUENCE(writes).RETURN(true);
     CHECK_FALSE(power.start_discharge_to_limit());
     CHECK_FALSE(power.discharge_to_limit_pending());
+    logged(R"("event":"refused","reason":"lease_write")");
+    logged(R"("event":"cleared","reason":"lease_write")");
   }
   SECTION("refreshes on safe polls and stops for target, hazards or cancellation") {
     {
@@ -2574,8 +2592,15 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
     }
     {
       REQUIRE_CALL(bms, set_battery_discharge_lease(true)).RETURN(true);
+      const auto writes = store.commit_count;
       now += PowerService::CHARGE_CHECK_INTERVAL_MS;
       power.poll_bms();
+      CHECK(store.commit_count == writes);
+    }
+    SECTION("OTA stops active discharge") {
+      REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
+      REQUIRE(power.stop_discharge_to_limit(DischargeReason::Ota));
+      logged(R"("event":"stopped","reason":"ota")");
     }
     SECTION("full charge takes precedence only after verified sink clear") {
       trompeloeil::sequence writes;
@@ -2610,65 +2635,77 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
       ALLOW_CALL(fg, read_average_current_ma(trompeloeil::_)).RETURN(false);
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"gauge_current","mode":"manual")");
     }
     SECTION("60% stops and leaves the 50-60% charge inhibit armed") {
       soc = 60;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
       CHECK(power.charge_limit_paused());
+      logged(R"("event":"stopped","reason":"target","mode":"manual")");
     }
     SECTION("unplug stops on the fast status poll") {
       source = BmsPowerSource::OtgMode;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       BmsStatus status;
       CHECK(power.poll_status(status));
+      logged(R"("event":"stopped","reason":"detached","mode":"manual")");
     }
     SECTION("SOC read failure stops even if charger estimates a high SOC") {
       soc_ok = false;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"gauge_soc","mode":"manual")");
     }
     SECTION("gauge status read failure stops") {
       flags_ok = false;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"gauge_flags","mode":"manual")");
     }
     SECTION("gauge resets stop the operation") {
       flags = FgFlags::ITPOR;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"gauge_reset","mode":"manual")");
     }
     SECTION("thermal changes stop the operation") {
       cell_c = 48;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"pack_thermal","mode":"manual")");
     }
     SECTION("hot charger or missing PMID stops the operation") {
       die_c = 70;
       pmid_mv = 0;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"die_hot","mode":"manual")");
     }
     SECTION("a charger watchdog expiry never restarts discharge") {
       watchdog_expired = true;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"watchdog","mode":"manual")");
     }
     SECTION("a stalled task cannot renew an expired lease even if the fault flag was lost") {
       now += 50000;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"lease_expired","mode":"manual")");
     }
     SECTION("timeout stops without reaching target") {
       now += 60ULL * 60 * 60 * 1000;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"stopped","reason":"timeout","mode":"manual")");
     }
     SECTION("turning the limit off clears the sink before ordinary charging") {
       trompeloeil::sequence writes;
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).IN_SEQUENCE(writes).RETURN(true);
       REQUIRE_CALL(bms, set_charge_enable(true)).IN_SEQUENCE(writes).RETURN(true);
       power.set_charge_limit_enabled(false);
+      logged(R"("event":"stopped","reason":"limit_off","mode":"manual")");
     }
     SECTION("a failed cancel is retried without renewing the discharge lease") {
       FORBID_CALL(bms, set_battery_discharge_lease(true));
@@ -2679,6 +2716,8 @@ TEST_CASE("active discharge only renews while above 60% with fresh safe telemetr
       }
       REQUIRE_CALL(bms, set_battery_discharge_lease(false)).RETURN(true);
       power.poll_bms();
+      logged(R"("event":"clear_failed","reason":"manual")");
+      logged(R"("event":"stopped","reason":"manual","mode":"manual")");
     }
     CHECK_FALSE(power.discharge_to_limit_pending());
   }

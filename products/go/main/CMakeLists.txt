@@ -16,6 +16,7 @@ idf_component_register(
          "tracking/go_tracking_session.cpp"
          "go_ota.cpp"
          "go_power.cpp"
+         "go_discharge_history.cpp"
          "sensor/go_sensor_lifecycle.cpp"
          "sensor/go_sensor_producer.cpp"
          "serial_command/serial_command.cpp"

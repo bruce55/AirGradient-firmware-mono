@@ -42,7 +42,7 @@ static void apply_stationary_power_save(WifiManager &wifi, bool enabled) {
 
 WifiService::WifiService(RtosQueueHandle event_queue, const Deps &deps, const Config &cfg)
     : _event_queue(event_queue), _wifi(deps.wifi), _ble(deps.ble), _http(deps.http),
-      _local_server(deps.local_server), _cfg(cfg) {
+      _local_server(deps.local_server), _history_handler(deps.discharge_history), _cfg(cfg) {
   _mdns_txt_values[0] = "AirGradient";
   _mdns_txt_values[1] = _cfg.model;
   _mdns_txt_values[2] = _cfg.serial_number;
@@ -445,6 +445,16 @@ void WifiService::stop_provisioning(bool stop_http_server) {
 // Local endpoint
 // ---------------------------------------------------------------------------
 
+static constexpr char HISTORY_PATH[] = "/api/v1/discharge-history";
+
+void WifiService::end_local_routes() {
+  if (_history_registered) {
+    _http.unregister_route(HttpMethod::Get, HISTORY_PATH);
+    _history_registered = false;
+  }
+  _local_server.end();
+}
+
 bool WifiService::ensure_local_http() {
   if (_local_http_active) {
     return true;
@@ -453,8 +463,15 @@ bool WifiService::ensure_local_http() {
   if (!_local_server.begin()) {
     return false;
   }
+  if (_history_handler) {
+    _history_registered = _http.register_route(HttpMethod::Get, HISTORY_PATH, _history_handler);
+    if (!_history_registered) {
+      end_local_routes();
+      return false;
+    }
+  }
   if (!_http.start(_cfg.http_port)) {
-    _local_server.end();
+    end_local_routes();
     return false;
   }
   log_heap(TAG, "wifi.local-http:post-activation");
@@ -499,7 +516,7 @@ void WifiService::stop_local_endpoint() {
   }
   _local_mdns_profile_installed = false;
   _http.stop();
-  _local_server.end();
+  end_local_routes();
   _local_http_active = false;
   log_heap(TAG, "wifi.local-http:post-deactivation");
 }
@@ -655,7 +672,7 @@ bool WifiService::_suspend(SuspendMode mode) {
   }
   _local_mdns_profile_installed = false;
   _http.stop();
-  _local_server.end();
+  end_local_routes();
   _local_http_active = false;
   if (mode == SuspendMode::Services) {
     return true;

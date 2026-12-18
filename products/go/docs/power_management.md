@@ -1,5 +1,7 @@
 # Power Management Service
 
+For unexpected stops, see [Go discharge history](local_server.md#go-discharge-history).
+
 Product-specific power management for AirGradient Go. Handles BMS status
 polling, battery monitoring, sleep cycle management, RTC state persistence,
 and shutdown. The orchestrator, [SensorLifecycle](sensor_lifecycle.md),

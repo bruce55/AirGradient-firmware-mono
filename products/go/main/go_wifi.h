@@ -23,6 +23,7 @@
 #include "go_events.h"
 #include "hal/ble_types.h"
 #include "rtos.h"
+#include "types/http_types.h"
 #include "types/provisioning_types.h"
 #include "types/wifi_types.h"
 
@@ -39,6 +40,7 @@ public:
     AgBleServer &ble;
     HttpServer &http;
     LocalServer &local_server;
+    HttpHandler discharge_history{};
   };
 
   struct Config {
@@ -244,6 +246,9 @@ private:
   AgBleServer &_ble;
   HttpServer &_http;
   LocalServer &_local_server;
+  HttpHandler _history_handler{};
+  bool _history_registered = false;
+  void end_local_routes();
   Config _cfg;
   bool _power_save_enabled = false;
 

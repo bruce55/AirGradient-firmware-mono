@@ -87,6 +87,47 @@ Go-specific admission and execution behavior is described below. In particular,
 queue saturation returns `503 busy`, while source policy or OTA can reject an
 otherwise valid operation with `403 forbidden`.
 
+### Go discharge history
+
+Enable **Settings → Wi-Fi → Home Assistant** and connect to the same trusted
+LAN. Open `http://<Go-IP>/api/v1/discharge-history` in a browser or save a copy
+after a failure, even if Wi-Fi was off at the time.
+
+```sh
+curl -fsS http://192.168.1.42/api/v1/discharge-history -o discharge-history.json
+```
+
+Replace the example address with the device IP. This Go-only GET uses the same
+listener and availability rules as measures. The LAN service is unauthenticated
+HTTP. Enabling it also exposes the existing local API. The new route has no
+write methods and returns no device identifiers, credentials or serial output.
+Events stay on the device and are not sent to the cloud.
+
+The newest 16 transitions are stored in NVS and returned in ascending `seq`
+order in `events`. The first USB observation after boot establishes the initial
+state. A normal deep-sleep wake does not generate a reset event. A `boot`
+after `started` without `stopped` means no stop was recorded. Check the raw
+ESP-IDF `esp_reset_reason_t` value in `reset_code`. A sudden power loss can
+prevent the last write. If `storage_ok` is false, the device encountered a
+read or write error and RAM entries may not survive reboot. **Clear Data**
+also deletes this history along with measurements and routes.
+
+- `mode` distinguishes manual and auto operation. `waiting` marks delay start
+  or restart after an observation gap. `delay_h` is the configured delay.
+  `refused` records the first unmet condition at the automatic deadline
+  or a rejected start. A later safe poll may still start the sink.
+- `started` follows successful lease activation. `stopped` reports the first
+  stop reason, such as `detached`, `target`, `pack_thermal`, `gauge_current`
+  (missing current), `watchdog`, `lease_expired`, `timeout`, `manual` or `ota`.
+  `clear_failed` means the clear was unconfirmed. `cleared` denotes cleanup
+  without confirmed activation. `override` covers one-time full charging.
+  `auto_blocked` indicates automatic attempts are inhibited for this connection.
+- `utc` is Unix time in seconds when valid. `uptime_s` is relative to this
+  CPU boot. Missing values are null. `sample_age_s` dates the most recent
+  full sample, which can predate a fast USB or fault check. `soc` and `target`
+  are percentages. `fg_ma` is signed fuel-gauge current. `pack_c`, `die_c`
+  and `gauge_c` are temperatures in °C. Voltages are in mV.
+
 ### Measures
 
 `GET /api/v1/measures` reads a mutex-protected snapshot of the orchestrator's

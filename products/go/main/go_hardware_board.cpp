@@ -764,6 +764,11 @@ PowerService &GoHardwareBoard::power() {
     if (_fuel_gauge != nullptr && _fuel_gauge->ready()) {
       _power->set_fuel_gauge(_fuel_gauge);
     }
+    static NvsConfigStore history_store("go_dsg");
+    const auto reset = esp_reset_reason();
+    static GoDischargeHistory history(history_store, static_cast<int>(reset),
+                                      reset == ESP_RST_DEEPSLEEP);
+    _power->set_history(&history);
     _power_ready = true;
   }
   return *_power;

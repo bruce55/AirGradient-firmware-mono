@@ -845,7 +845,7 @@ bool PowerService::set_charge_full(bool enable) {
   return true;
 }
 bool PowerService::start_discharge_to_limit() { return false; }
-bool PowerService::stop_discharge_to_limit() { return true; }
+bool PowerService::stop_discharge_to_limit(DischargeReason) { return true; }
 
 void PowerService::set_fuel_gauge(FuelGaugeDevice * /*fg*/) {}
 

@@ -8,6 +8,9 @@
  */
 
 #include "go_local_api.h"
+#include "go_discharge_history.h"
+#include "hal/http_request.h"
+#include "hal/http_response.h"
 
 #include <cmath>
 #include <cstring>
@@ -256,6 +259,26 @@ void GoLocalApiService::publish_wifi_rssi(std::optional<int> wifi_rssi) {
   }
   _system_info.wifi_rssi = wifi_rssi;
   _mutex.unlock();
+}
+
+HttpHandler GoLocalApiService::history_handler(GoDischargeHistory *history) {
+  return [this, history](const HttpRequest &request, HttpResponse &response) {
+    response.set_header("Cache-Control", "no-store");
+    if (request.method() != HttpMethod::Get || access() == ConfigAccess::Disabled) {
+      response.json(HttpStatus::Forbidden,
+                    R"({"error":{"code":"forbidden","message":"forbidden"}})");
+      return;
+    }
+    // As for LocalServer's GET scratch buffer, the single listener task sends
+    // the borrowed body before dispatching another request. No flash or bus I/O.
+    static char body[GoDischargeHistory::JsonSize];
+    if (!history || !history->json(body, sizeof(body))) {
+      response.json(HttpStatus::ServiceUnavailable,
+                    R"({"error":{"code":"busy","message":"busy"}})");
+      return;
+    }
+    response.body_static(HttpStatus::Ok, body, strlen(body), "application/json");
+  };
 }
 
 void GoLocalApiService::set_access(ConfigAccess access) {

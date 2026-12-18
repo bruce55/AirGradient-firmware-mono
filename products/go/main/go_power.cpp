@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 
 #include "ag_log.h"
@@ -140,12 +141,54 @@ void PowerService::set_fuel_gauge(FuelGaugeDevice *fg) { _fg = fg; }
 // BMS operations
 // ---------------------------------------------------------------------------
 
+namespace {
+using Reason = DischargeReason;
+using Entry = DischargeEvent;
+Reason charger_fault(const BmsStatus &status) {
+  if (status.power_source == BmsPowerSource::Unknown)
+    return Reason::ChargerRead;
+  if (!bms_power_source_has_external_input(status.power_source))
+    return Reason::Detached;
+  if (!status.is_charging_state_valid())
+    return Reason::ChargerRead;
+  if (status.watchdog_expired)
+    return Reason::Watchdog;
+  if (status.safety_timer_expired)
+    return Reason::SafetyTimer;
+  if (status.thermal_regulation)
+    return Reason::ThermalRegulation;
+  if (status.vsys_regulation)
+    return Reason::SystemRegulation;
+  if (status.input_voltage_regulation)
+    return Reason::InputRegulation;
+  return Reason::None;
+}
+} // namespace
+
+void PowerService::note(Entry event, Reason reason, uint8_t origin) {
+  if (!_history)
+    return;
+  auto record = _sample;
+  record.event = event;
+  record.reason = reason;
+  record.origin = origin;
+  record.target = _charge_limit_enabled ? _target : -1;
+  record.delay_h = _auto ? _delay_ms / 3600000 : 0;
+  record.blocked = _sample.usb != 0 && _blocked;
+  _history->record(record);
+}
+
 void PowerService::set_charge_limit_enabled(bool enabled, int target, bool automatic, int hours) {
   const bool range_changed = _charge_limit_enabled != enabled || _target != target;
   const uint64_t delay = hours * 3600000ULL;
   automatic &= enabled;
   if (!range_changed && automatic == _auto && delay == _delay_ms)
     return;
+  const Reason change = !enabled             ? Reason::LimitOff
+                        : range_changed      ? Reason::RangeChanged
+                        : _auto != automatic ? (automatic ? Reason::AutoChanged : Reason::AutoOff)
+                                             : Reason::DelayChanged;
+  _refused = false;
   _since.reset();
   _remaining_ms = _delay_ms = delay;
   _auto = automatic;
@@ -163,11 +206,19 @@ void PowerService::set_charge_limit_enabled(bool enabled, int target, bool autom
     }
   }
   if (discharge_to_limit_pending())
-    stop_discharge_to_limit();
+    stop_discharge_to_limit(change);
 }
 
 void PowerService::observe_usb(BmsPowerSource source) {
   _usb = bms_power_source_has_external_input(source);
+  _sample.usb = source == BmsPowerSource::Unknown ? -1 : (_usb ? 1 : 0);
+  if (_history && _sample.usb != _history->last_usb()) {
+    note(Entry::Usb,
+         source == BmsPowerSource::Unknown ? Reason::SourceUnknown
+         : _usb                            ? Reason::Attached
+                                           : Reason::Detached,
+         0);
+  }
   if (!_usb) {
     _eligible = false;
     _since.reset();
@@ -190,6 +241,9 @@ void PowerService::observe_usb(BmsPowerSource source) {
       _full = false;
       reconcile_charging();
     }
+    _refused = false;
+    if (_auto && !_blocked && !_full)
+      note(Entry::Waiting, _since ? Reason::ObservationGap : Reason::Delay, 2);
     _since = now;
   }
   _last_usb_ms = now;
@@ -198,7 +252,9 @@ void PowerService::observe_usb(BmsPowerSource source) {
 }
 
 bool PowerService::set_charge_full(bool enable) {
+  GoDischargeHistory::Batch batch(_history);
   if (!enable) {
+    note(Entry::Override, Reason::FullCancel, 1);
     _full = false;
     reconcile_charging();
     return true;
@@ -207,17 +263,27 @@ bool PowerService::set_charge_full(bool enable) {
     return false;
   _blocked = true;
   // Always clear and read back the interlock, even after an uncertain write.
+  const bool pending = discharge_to_limit_pending();
+  _stop_reason = Reason::FullCharge;
   _discharge_state = DischargeState::Stopping;
-  if (!_bms->set_battery_discharge_lease(false))
+  if (!_bms->set_battery_discharge_lease(false)) {
+    note(Entry::ClearFailed, _stop_reason, _origin);
     return false;
+  }
+  if (pending)
+    note(_recorded_active ? Entry::Stopped : Entry::Cleared, _stop_reason, _origin);
+  _recorded_active = false;
+  _origin = 0;
   _discharge_state = DischargeState::Idle;
   _applied_charge_enabled = false;
   const auto s = poll_bms();
   if (!_usb || !_charge_limit_soc_valid || !s.charger_status.is_charging_state_valid() ||
       s.charger_status.watchdog_expired || s.charger_status.safety_timer_expired ||
       !s.telemetry.is_battery_temperature_valid() || _thermal_charge_disabled ||
-      _manual_charge_disabled || s.ship_mode_request != ShipModeRequest::None)
+      _manual_charge_disabled || s.ship_mode_request != ShipModeRequest::None) {
+    note(Entry::Override, Reason::FullRejected, 1);
     return false;
+  }
   _full = true;
   _blocked = true;
   _last_usb_ms = RTOS::get_time_ms();
@@ -227,6 +293,7 @@ bool PowerService::set_charge_full(bool enable) {
     _full = false;
     reconcile_charging();
   }
+  note(Entry::Override, _full ? Reason::FullCharge : Reason::FullRejected, 1);
   return _full;
 }
 
@@ -254,29 +321,38 @@ bool PowerService::start_discharge_to_limit() {
   if (_full || !_charge_limit_enabled || _bms == nullptr || discharge_to_limit_pending()) {
     return false;
   }
+  _origin = 1;
   _discharge_state = DischargeState::Starting;
   _discharge_started_ms = RTOS::get_time_ms();
   (void)poll_bms();
   return _discharge_state == DischargeState::Active;
 }
 
-bool PowerService::stop_discharge_to_limit() {
+bool PowerService::stop_discharge_to_limit(Reason reason) {
   if (!discharge_to_limit_pending()) {
     return true;
   }
+  const bool retry = _discharge_state == DischargeState::Stopping;
+  if (!retry)
+    _stop_reason = reason;
   _blocked = _usb || _blocked;
   _discharge_state = DischargeState::Stopping;
   if (_bms == nullptr || !_bms->set_battery_discharge_lease(false)) {
+    if (!retry)
+      note(Entry::ClearFailed, _stop_reason, _origin);
     return false;
   }
   AG_LOGI(TAG, "Battery discharge stopped");
   _discharge_state = DischargeState::Idle;
   _applied_charge_enabled = false; // The stop write also clears EN_CHG.
   reconcile_charging();
+  note(_recorded_active ? Entry::Stopped : Entry::Cleared, _stop_reason, _origin);
+  _recorded_active = false;
+  _origin = 0;
   return true;
 }
 
-bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
+DischargeReason PowerService::discharge_condition(const PowerSnapshot &s) const {
   // Conservative operating envelope for this optional BAT-sink use.
   constexpr float MIN_BATTERY_V = 3.5f;
   constexpr float MAX_BATTERY_V = 4.25f;
@@ -285,20 +361,40 @@ bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
   constexpr int16_t MAX_DIE_TEMPERATURE_C = 65;
   const auto &t = s.telemetry;
   const auto &b = s.charger_status;
-  return _charge_limit_enabled && !_manual_charge_disabled && !_thermal_charge_disabled &&
-         s.ship_mode_request == ShipModeRequest::None &&
-         s.battery_percent_source == BatteryPercentSource::FuelGauge &&
-         s.fg_soc_percent > _target && t.is_battery_temperature_valid() &&
-         s.fg_current_ma != BmsInvalid::CURRENT_MA &&
-         s.fg_internal_temperature_c > BmsInvalid::FG_TEMP_C &&
-         !(s.fg_flags & (FgFlags::ITPOR | FgFlags::CFGUP)) && t.battery_voltage >= MIN_BATTERY_V &&
-         t.battery_voltage <= MAX_BATTERY_V && t.charging_voltage >= MIN_INPUT_V &&
-         t.charging_voltage <= MAX_INPUT_V && t.die_temperature_c != BmsInvalid::TEMPERATURE_C &&
-         t.die_temperature_c <= MAX_DIE_TEMPERATURE_C &&
-         t.pmid_voltage_mv != BmsInvalid::VOLTAGE_MV && t.pmid_voltage_mv >= PMID_HEALTHY_MIN_MV &&
-         bms_power_source_has_external_input(b.power_source) && b.is_charging_state_valid() &&
-         !b.thermal_regulation && !b.vsys_regulation && !b.input_voltage_regulation &&
-         !b.safety_timer_expired && !b.watchdog_expired;
+  const auto fault = charger_fault(b);
+  if (fault != Reason::None)
+    return fault;
+  if (!_charge_limit_enabled)
+    return Reason::LimitOff;
+  if (_manual_charge_disabled)
+    return Reason::ManualInhibit;
+  if (s.ship_mode_request != ShipModeRequest::None)
+    return Reason::ShipMode;
+  if (!t.is_battery_temperature_valid())
+    return Reason::PackMissing;
+  if (_thermal_charge_disabled)
+    return Reason::PackThermal;
+  if (s.battery_percent_source != BatteryPercentSource::FuelGauge)
+    return Reason::GaugeSoc;
+  if (s.fg_soc_percent <= _target)
+    return Reason::Target;
+  if (s.fg_current_ma == BmsInvalid::CURRENT_MA)
+    return Reason::GaugeCurrent;
+  if (!(s.fg_internal_temperature_c > BmsInvalid::FG_TEMP_C))
+    return Reason::GaugeTemp;
+  if (s.fg_flags & (FgFlags::ITPOR | FgFlags::CFGUP))
+    return Reason::GaugeReset;
+  if (!(t.battery_voltage >= MIN_BATTERY_V && t.battery_voltage <= MAX_BATTERY_V))
+    return Reason::BatteryVoltage;
+  if (!(t.charging_voltage >= MIN_INPUT_V && t.charging_voltage <= MAX_INPUT_V))
+    return Reason::InputVoltage;
+  if (t.die_temperature_c == BmsInvalid::TEMPERATURE_C)
+    return Reason::DieMissing;
+  if (t.die_temperature_c > MAX_DIE_TEMPERATURE_C)
+    return Reason::DieHot;
+  if (t.pmid_voltage_mv == BmsInvalid::VOLTAGE_MV || t.pmid_voltage_mv < PMID_HEALTHY_MIN_MV)
+    return Reason::Pmid;
+  return Reason::None;
 }
 
 void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok) {
@@ -308,31 +404,41 @@ void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool
   constexpr uint64_t MAX_DISCHARGE_MS = 60ULL * 60 * 60 * 1000;
   const bool starting = _discharge_state == DischargeState::Starting;
   const auto now = RTOS::get_time_ms();
-  if (_discharge_state == DischargeState::Stopping || !fg_flags_ok ||
-      !discharge_conditions_ok(snapshot) || (!starting && now - _last_lease_ms >= LEASE_MS) ||
-      now - _discharge_started_ms >= MAX_DISCHARGE_MS) {
+  auto reason = !fg_flags_ok ? Reason::GaugeFlags : discharge_condition(snapshot);
+  if (reason == Reason::None && now - _discharge_started_ms >= MAX_DISCHARGE_MS)
+    reason = Reason::Timeout;
+  if (reason == Reason::None && !starting && now - _last_lease_ms >= LEASE_MS)
+    reason = Reason::LeaseExpired;
+  if (_discharge_state == DischargeState::Stopping || reason != Reason::None) {
     if (starting) {
       _discharge_state = DischargeState::Idle; // No sink write was attempted.
+      note(Entry::Refused, reason, _origin);
+      _origin = 0;
     } else {
-      (void)stop_discharge_to_limit();
+      (void)stop_discharge_to_limit(reason);
     }
     return;
   }
 
   if (!_bms->set_battery_discharge_lease(true)) {
     // The write may have reached the chip even if the acknowledgement failed.
-    (void)stop_discharge_to_limit();
+    if (starting)
+      note(Entry::Refused, Reason::LeaseWrite, _origin);
+    (void)stop_discharge_to_limit(Reason::LeaseWrite);
     return;
   }
   _applied_charge_enabled = false;
   _last_lease_ms = now;
   _discharge_state = DischargeState::Active;
   if (starting) {
+    _recorded_active = true;
+    note(Entry::Started, _origin == 1 ? Reason::Manual : Reason::Delay, _origin);
     AG_LOGI(TAG, "Battery discharge started at %u%%", snapshot.fg_soc_percent);
   }
 }
 
 PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
+  GoDischargeHistory::Batch batch(_history);
   PowerSnapshot status{};
 
   bool telemetry_ok = false;
@@ -499,15 +605,41 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     s_charge_limit_latched = _charge_limit_latched;
     s_charge_limit_thermal_block = _thermal_charge_disabled;
   }
+  if (_history) {
+    const auto &t = status.telemetry;
+    _sample = {};
+    _sample.sample_s = RTOS::get_time_ms() / 1000;
+    if (fg_soc_ok)
+      _sample.soc = fg_soc;
+    _sample.current_ma = status.fg_current_ma;
+    _sample.die_c = t.die_temperature_c;
+    _sample.pack_c = t.battery_temperature_c;
+    if (status.fg_internal_temperature_c > BmsInvalid::FG_TEMP_C &&
+        status.fg_internal_temperature_c < 200)
+      _sample.gauge_c = std::lround(status.fg_internal_temperature_c);
+    if (t.is_battery_voltage_valid() && t.battery_voltage < 32)
+      _sample.battery_mv = std::lround(t.battery_voltage * 1000);
+    if (t.is_charging_voltage_valid() && t.charging_voltage < 32)
+      _sample.input_mv = std::lround(t.charging_voltage * 1000);
+    if (t.pmid_voltage_mv <= INT16_MAX)
+      _sample.pmid_mv = t.pmid_voltage_mv;
+  }
   observe_usb(status.charger_status.power_source);
   if (_full &&
       (!fg_soc_ok || !telemetry_ok || !telemetry.is_battery_temperature_valid() ||
        status.charger_status.watchdog_expired || status.charger_status.safety_timer_expired ||
        !status.charger_status.is_charging_state_valid()))
     _full = false;
-  _eligible = fg_flags_ok && discharge_conditions_ok(status);
+  const auto reason = fg_flags_ok ? discharge_condition(status) : Reason::GaugeFlags;
+  _eligible = reason == Reason::None;
+  if (_auto && !_blocked && !_full && !_eligible && !discharge_to_limit_pending() && _since &&
+      _remaining_ms == 0 && !_refused) {
+    note(Entry::Refused, reason, 2);
+    _refused = true;
+  }
   if (_auto && !_blocked && !_full && _eligible && !discharge_to_limit_pending() && _since &&
       _remaining_ms == 0) {
+    _origin = 2;
     _blocked = true; // One attempt per connection, including a failed lease.
     _discharge_state = DischargeState::Starting;
     _discharge_started_ms = RTOS::get_time_ms();
@@ -598,7 +730,7 @@ bool PowerService::set_charge_current_ma(uint16_t current_ma) {
 void PowerService::set_manual_charge_disabled(bool disabled) {
   _manual_charge_disabled = disabled;
   if (disabled) {
-    (void)stop_discharge_to_limit();
+    (void)stop_discharge_to_limit(Reason::ManualInhibit);
   }
   reconcile_charging();
 }
@@ -659,16 +791,18 @@ bool PowerService::poll_charging_status(BmsChargingState &state) {
 }
 
 bool PowerService::poll_status(BmsStatus &status) {
+  GoDischargeHistory::Batch batch(_history);
   status = BmsStatus{};
   const bool ok = _bms != nullptr && _bms->read_status(status);
   observe_usb(ok ? status.power_source : BmsPowerSource::Unknown);
-  if (discharge_to_limit_pending() &&
-      (_discharge_state == DischargeState::Stopping || !ok ||
-       !bms_power_source_has_external_input(status.power_source) || status.thermal_regulation ||
-       status.input_voltage_regulation || status.watchdog_expired || status.safety_timer_expired ||
-       status.vsys_regulation || !status.is_charging_state_valid() ||
-       RTOS::get_time_ms() - _last_lease_ms >= LEASE_MS)) {
-    (void)stop_discharge_to_limit();
+  if (discharge_to_limit_pending()) {
+    auto reason = ok ? charger_fault(status) : Reason::ChargerRead;
+    if (_discharge_state == DischargeState::Stopping)
+      reason = _stop_reason;
+    else if (reason == Reason::None && RTOS::get_time_ms() - _last_lease_ms >= LEASE_MS)
+      reason = Reason::LeaseExpired;
+    if (reason != Reason::None)
+      (void)stop_discharge_to_limit(reason);
   }
   if (!ok) {
     AG_LOGW(TAG, "poll_status: read_status() failed");
@@ -677,7 +811,7 @@ bool PowerService::poll_status(BmsStatus &status) {
 }
 
 bool PowerService::request_system_power_reset() {
-  if (!stop_discharge_to_limit()) {
+  if (!stop_discharge_to_limit(Reason::PowerReset)) {
     return false;
   }
   return _bms != nullptr && _bms->request_system_power_reset();
@@ -747,7 +881,7 @@ bool PowerService::set_watchdog_timeout_ms(uint32_t timeout_ms) {
 }
 
 void PowerService::reboot() {
-  (void)stop_discharge_to_limit();
+  (void)stop_discharge_to_limit(Reason::Restart);
   constexpr uint32_t BUTTON_RELEASE_POLL_MS = 50;
   while (_config.pin_wake_button_power >= 0 &&
          _gpio.get_level(_config.pin_wake_button_power) == 0) {
@@ -764,7 +898,7 @@ void PowerService::reboot() {
 }
 
 void PowerService::shutdown() {
-  (void)stop_discharge_to_limit();
+  (void)stop_discharge_to_limit(Reason::Shutdown);
 #ifndef TEST_HOST
   AG_LOGI(TAG, "shutdown: entering BMS ship mode (QoN)");
   if (_bms == nullptr || !_bms->enter_ship_mode()) {

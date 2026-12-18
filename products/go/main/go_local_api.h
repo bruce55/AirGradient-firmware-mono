@@ -26,6 +26,8 @@
 #include "types/local_config.h"
 #include "types/local_server_result.h"
 #include "types/system_info.h"
+#include "types/http_types.h"
+class GoDischargeHistory;
 
 enum class LocalApiRequestKind : uint8_t {
   Config,
@@ -72,6 +74,7 @@ public:
 
   void set_access(ConfigAccess access);
   ConfigAccess access() const;
+  HttpHandler history_handler(GoDischargeHistory *history);
 
   bool pop_request(uint32_t event_epoch, LocalApiRequest &request);
   size_t clear_requests();

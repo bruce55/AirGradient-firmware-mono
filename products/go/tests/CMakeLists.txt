@@ -190,6 +190,7 @@ catch_discover_tests(go_storage_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_power_test_support
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_discharge_history.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_power.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-watchdog/airgradient_watchdog.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/common.cpp"
@@ -197,6 +198,7 @@ add_library(go_power_test_support
 )
 
 target_include_directories(go_power_test_support PUBLIC
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-wifi/tests"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-watchdog/include"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-bms"
@@ -271,6 +273,7 @@ catch_discover_tests(go_ui_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_orchestrator_test_support
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_discharge_history.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/accel_service.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/shake_detector.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_orchestrator.cpp"
@@ -559,6 +562,7 @@ catch_discover_tests(go_gps_types_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_app_test_support
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_discharge_history.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/accel_service.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/accel/shake_detector.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_app.cpp"
@@ -683,6 +687,7 @@ add_library(go_cloud_test_support
 )
 
 target_include_directories(go_cloud_test_support PUBLIC
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-http-server"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-ota"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/include"
@@ -714,6 +719,7 @@ catch_discover_tests(go_cloud_tests)
 # ---------------------------------------------------------------------------
 
 add_library(go_local_api_test_support
+    "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_discharge_history.cpp"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main/go_local_api.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/retained_uptime.cpp"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/measurement_corrections.cpp"
@@ -721,6 +727,7 @@ add_library(go_local_api_test_support
 )
 
 target_include_directories(go_local_api_test_support PUBLIC
+    "${AIRGRADIENT_REPO_ROOT}/components/airgradient-http-server"
     "${AIRGRADIENT_REPO_ROOT}/products/go/main"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-common/include"
     "${AIRGRADIENT_REPO_ROOT}/components/airgradient-config/hal"
@@ -740,6 +747,7 @@ target_link_libraries(go_local_api_tests PRIVATE
 )
 
 catch_discover_tests(go_local_api_tests)
+target_link_libraries(go_wifi_tests PRIVATE go_local_api_test_support)
 
 # ---------------------------------------------------------------------------
 # go_types tests — header-only type helpers, no hardware or clock access

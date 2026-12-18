@@ -1001,7 +1001,8 @@ void GoApp::run_button_wake_path(const RtcAppState &state) {
   auto *stationary_strings = new StationaryStrings(make_stationary_strings(serial));
   auto *wifi_service = new WifiService(
       event_queue,
-      {_board.wifi_manager(), _board.ble_server(), _board.http_server(), *local_server},
+      {_board.wifi_manager(), _board.ble_server(), _board.http_server(), *local_server,
+       local_api_service->history_handler(_board.power().history())},
       make_wifi_service_config(*stationary_strings, serial.c_str(), firmware_version));
 
   // Inert until start(); heap claimed only when Stationary + online.
@@ -1173,7 +1174,8 @@ void GoApp::run_interactive(WakeCause cause, RtcAppState boot_state, BootHandoff
   auto *stationary_strings = new StationaryStrings(make_stationary_strings(serial));
   auto *wifi_service = new WifiService(
       event_queue,
-      {_board.wifi_manager(), _board.ble_server(), _board.http_server(), *local_server},
+      {_board.wifi_manager(), _board.ble_server(), _board.http_server(), *local_server,
+       local_api_service->history_handler(_board.power().history())},
       make_wifi_service_config(*stationary_strings, serial.c_str(), firmware_version));
 
   auto *serial_command_channel = new UsbSerialCommandChannel();

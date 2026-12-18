@@ -2446,6 +2446,8 @@ bool Orchestrator::clear_data() {
 
   _svc.ble_service.handle_history_end();
   const bool logs_cleared = _svc.storage_service.clear_measurements();
+  auto *history = _svc.power_service.history();
+  const bool history_cleared = !history || history->clear();
   _svc.storage_service.clear_cache();
   const bool routes_cleared = _svc.storage_service.clear_routes();
 
@@ -2454,18 +2456,18 @@ bool Orchestrator::clear_data() {
                                    _tracking.remaining_minutes());
   }
 
-  if (routes_cleared && logs_cleared) {
+  if (routes_cleared && logs_cleared && history_cleared) {
     _svc.ui_manager.show_snackbar("Data cleared");
   } else {
     _svc.ui_manager.show_snackbar("Data clear failed");
   }
   update_display();
 
-  return routes_cleared && logs_cleared;
+  return routes_cleared && logs_cleared && history_cleared;
 }
 
 bool Orchestrator::factory_reset(bool preserve_corrections) {
-  (void)_svc.power_service.stop_discharge_to_limit();
+  (void)_svc.power_service.stop_discharge_to_limit(DischargeReason::FactoryReset);
   const bool wait = _svc.ui_manager.current_screen() == Screen::TrackingStatus;
   const bool should_preserve_corrections = preserve_corrections || _manufacturing_mode;
   AG_LOGI(TAG, "factory_reset: preserve_corrections=%d", should_preserve_corrections);
@@ -2523,7 +2525,7 @@ void Orchestrator::save_tag(uint8_t tag_index, const char *tag_label) {
 void Orchestrator::shutdown(ShipModeRequest reason) {
   AG_LOGI(TAG, "shutdown (reason=%d)", static_cast<int>(reason));
   _shutting_down = true;
-  (void)_svc.power_service.stop_discharge_to_limit();
+  (void)_svc.power_service.stop_discharge_to_limit(DischargeReason::Shutdown);
   _sensors.clear_ble_refresh();
   _svc.accel_service.stop();
 
@@ -3555,7 +3557,7 @@ void Orchestrator::on_wifi_ota_available() {
 }
 
 void Orchestrator::enter_ota() {
-  (void)_svc.power_service.stop_discharge_to_limit();
+  (void)_svc.power_service.stop_discharge_to_limit(DischargeReason::Ota);
   AG_LOGI(TAG, "enter_ota: quiescing services for OTA");
   log_heap(TAG, "ota.commit:enter");
   if (wifi_active()) {

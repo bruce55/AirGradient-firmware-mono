@@ -12,6 +12,12 @@
  */
 
 #include "go_wifi.h"
+#include "go_local_api.h"
+#include "go_discharge_history.h"
+#include "hal/http_response.h"
+#include "tests/test_http_request.h"
+#include "cJSON.h"
+#include <memory>
 
 #include "fake_config_store.h"
 #include "go_events.h"
@@ -227,16 +233,23 @@ public:
       call_log->push_back("http_stop");
     }
   }
-  bool register_route(HttpMethod, const char *, HttpHandler) override {
+  HttpHandler history;
+  bool register_route(HttpMethod method, const char *path, HttpHandler handler) override {
     ++register_calls;
     const bool success =
         register_result && (register_fail_on == 0 || register_calls != register_fail_on);
     if (success) {
       ++active_routes;
+      if (std::string(path) == "/api/v1/discharge-history") {
+        CHECK(method == HttpMethod::Get);
+        history = handler;
+      }
     }
     return success;
   }
-  bool unregister_route(HttpMethod, const char *) override {
+  bool unregister_route(HttpMethod, const char *path) override {
+    if (std::string(path) == "/api/v1/discharge-history")
+      history = {};
     ++unregister_calls;
     if (active_routes > 0) {
       --active_routes;
@@ -376,10 +389,11 @@ struct Fixture {
   LocalServer local_server{http, {providers, &providers, ConfigAccess::ReadWrite, &providers}};
   WifiService svc;
 
-  explicit Fixture(const WifiService::Config &config = {}, AgBleServer *ble_override = nullptr)
+  explicit Fixture(const WifiService::Config &config = {}, AgBleServer *ble_override = nullptr,
+                   HttpHandler handler = {})
       : svc(&event_queue_sentinel,
             WifiService::Deps{wifi, ble_override != nullptr ? *ble_override : ble, http,
-                              local_server},
+                              local_server, handler},
             config) {
     RTOS::set_instance(&rtos);
   }
@@ -2136,4 +2150,95 @@ TEST_CASE("opening attached setup cancels an old saved-network deadline", "[go_w
   f.svc.tick(60'000);
   CHECK(f.rtos.first_event(EventType::WifiConnectionTimeout) == nullptr);
   CHECK(ble.deinit_count == 0);
+}
+
+TEST_CASE("Go LAN discharge history follows endpoint ownership and survives restart",
+          "[go_wifi][local_endpoint][discharge]") {
+  GoLocalApiService api(&event_queue_sentinel, {});
+  GoDischargeHistory *history = nullptr;
+  Fixture f({}, nullptr,
+            [&](const HttpRequest &q, HttpResponse &r) { api.history_handler(history)(q, r); });
+  SECTION("registration failure releases all routes") {
+    f.http.register_fail_on = LOCAL_API_ROUTE_COUNT + 1;
+    CHECK_FALSE(f.svc.ensure_local_http());
+    CHECK(f.http.active_routes == 0);
+    CHECK(f.http.start_calls == 0);
+    return;
+  }
+  SECTION("read-only route returns bounded chronological JSON") {
+    REQUIRE(f.svc.ensure_local_http());
+    REQUIRE(f.http.history);
+    TestHttpRequest get(HttpMethod::Get, "/api/v1/discharge-history");
+    HttpResponse response;
+    f.http.history(get, response);
+    CHECK(response.status == HttpStatus::Forbidden);
+    api.set_access(ConfigAccess::ReadOnly);
+    f.http.history(get, response);
+    CHECK(response.status == HttpStatus::ServiceUnavailable);
+    FakeConfigStore store;
+    {
+      GoDischargeHistory log(store, 1, false);
+      DischargeRecord event{};
+      event.event = DischargeEvent::Started;
+      event.reason = DischargeReason::Delay;
+      event.origin = 2;
+      event.current_ma = -31;
+      event.usb = 1;
+      event.sample_s = 2;
+      f.rtos.now_ms = 5000;
+      for (int i = 0; i < 20; ++i)
+        log.record(event);
+      CHECK(store._blobs.size() == 16);
+    }
+    GoDischargeHistory wake(store, 8, true);
+    CHECK(wake.last_usb() == 1);
+    CHECK(store.commit_count == 21);
+    GoDischargeHistory restored(store, 4, false);
+    history = &restored;
+    HttpResponse ok;
+    f.http.history(get, ok);
+    REQUIRE(ok.status == HttpStatus::Ok);
+    REQUIRE(ok.header_count > 0);
+    CHECK(std::string(ok.headers[0].value) == "no-store");
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        cJSON_Parse(static_cast<const char *>(ok.body_data())), cJSON_Delete);
+    REQUIRE(root);
+    auto *events = cJSON_GetObjectItem(root.get(), "events");
+    REQUIRE(cJSON_GetArraySize(events) == 16);
+    for (int i = 0; i < 16; ++i) {
+      auto *e = cJSON_GetArrayItem(events, i);
+      CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(e, "seq")) == 7 + i);
+      CHECK(cJSON_IsNull(cJSON_GetObjectItem(e, "pack_c")));
+      if (i == 15) {
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(e, "reset_code")) == 4);
+        CHECK(cJSON_IsNull(cJSON_GetObjectItem(e, "fg_ma")));
+      } else {
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(e, "fg_ma")) == -31);
+        CHECK(cJSON_GetNumberValue(cJSON_GetObjectItem(e, "sample_age_s")) == 3);
+      }
+      REQUIRE(cJSON_IsString(cJSON_GetObjectItem(e, "event")));
+      CHECK(std::string(cJSON_GetStringValue(cJSON_GetObjectItem(e, "event"))) ==
+            (i == 15 ? "boot" : "started"));
+    }
+    api.set_access(ConfigAccess::ReadWrite);
+    TestHttpRequest post(HttpMethod::Post, "/api/v1/discharge-history");
+    f.http.history(post, response);
+    CHECK(response.status == HttpStatus::Forbidden);
+    CHECK(store.commit_count == 22);
+    char buf[GoDischargeHistory::JsonSize];
+    CHECK_FALSE(restored.json(buf, 10));
+    store._blobs.begin()->second = "bad";
+    GoDischargeHistory degraded(store, 8, true);
+    REQUIRE(degraded.json(buf, sizeof(buf)));
+    CHECK(std::string(buf).find(R"("storage_ok":false)") != std::string::npos);
+    REQUIRE(degraded.clear());
+    REQUIRE(store._blobs.empty());
+    store.commit_should_fail = true;
+    degraded.record({});
+    REQUIRE(degraded.json(buf, sizeof(buf)));
+    CHECK(std::string(buf).find(R"("storage_ok":false)") != std::string::npos);
+    f.svc.stop_local_endpoint();
+    CHECK_FALSE(f.http.history);
+    CHECK(f.http.active_routes == 0);
+  }
 }

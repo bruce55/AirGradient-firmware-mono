@@ -15,6 +15,7 @@
 
 #include "airgradient_gpio.h"
 #include "go_settings.h"
+#include "go_discharge_history.h"
 
 #include "go_types.h"
 #include "hal/bms_device.h"
@@ -242,7 +243,9 @@ public:
   /// Start once, using fresh telemetry. An unsuccessful stop is retried
   /// without extending the independent charger watchdog lease.
   bool start_discharge_to_limit();
-  bool stop_discharge_to_limit();
+  bool stop_discharge_to_limit(DischargeReason reason = DischargeReason::Manual);
+  void set_history(GoDischargeHistory *history) { _history = history; }
+  GoDischargeHistory *history() const { return _history; }
   bool discharge_to_limit_pending() const { return _discharge_state != DischargeState::Idle; }
 
   /// An intermediate timer wake needs only a charge poll; the next sensor
@@ -513,7 +516,14 @@ private:
   uint64_t _discharge_started_ms = 0;
   uint64_t _last_lease_ms = 0;
   static constexpr uint64_t LEASE_MS = 50000;
-  bool discharge_conditions_ok(const PowerSnapshot &snapshot) const;
+  GoDischargeHistory *_history = nullptr;
+  DischargeRecord _sample{};
+  uint8_t _origin = 0;
+  bool _recorded_active = false;
+  DischargeReason _stop_reason = DischargeReason::None;
+  bool _refused = false;
+  void note(DischargeEvent event, DischargeReason reason, uint8_t origin);
+  DischargeReason discharge_condition(const PowerSnapshot &snapshot) const;
   void update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok);
 
   // Hardware state is unknown after an unsuccessful command. All charge
