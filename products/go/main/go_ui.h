@@ -38,6 +38,8 @@ enum class UIAction : uint8_t {
   SettingsChanged, ///< UI Manager updated internal settings state.
   ClearData,
   CalibrateCo2,
+  StartDischargeToLimit,
+  StopDischargeToLimit,
   SaveTag,                            ///< Accompanied by UIActionResult::tag_index.
   PlayMelody,                         ///< Accompanied by UIActionResult::melody.
   ConfirmSwitchProvisioningTransport, ///< User confirmed Yes on switch-transport overlay.

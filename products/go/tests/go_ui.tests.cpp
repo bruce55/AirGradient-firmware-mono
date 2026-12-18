@@ -326,6 +326,32 @@ TEST_CASE("UIManager: charge limit can be enabled and turned off in Operations",
   CHECK_FALSE(settings.charge_limit_enabled);
 }
 
+TEST_CASE("UIManager: discharge is a confirmed action without changing the saved charge limit",
+          "[UIManager][settings][charge_limit]") {
+  UIManager ui(DEFAULT_UI_CONFIG);
+  GoSettings settings{};
+  go_to_group(ui, "Operations");
+  open_row(ui, "Charge limit Off");
+  check_rows(ui, {"Exit", "Back", "Off", "50-60%"});
+  open_row(ui, "50-60%");
+  open_row(ui, "Charge limit 50-60%");
+  CHECK(open_row(ui, "Discharge to 60%").action == UIAction::None);
+  CHECK(ui.current_screen() == Screen::Confirm);
+  CHECK(open_row(ui, "No").action == UIAction::None);
+  CHECK(ui.current_screen() == Screen::Operations);
+  open_row(ui, "Charge limit 50-60%");
+  open_row(ui, "Discharge to 60%");
+  CHECK(open_row(ui, "Yes").action == UIAction::StartDischargeToLimit);
+  ui.apply_to_settings(settings);
+  CHECK(settings.charge_limit_enabled);
+
+  go_to_group(ui, "Operations");
+  open_row(ui, "Charge limit 50-60%");
+  CHECK(open_row(ui, "Cancel discharge").action == UIAction::StopDischargeToLimit);
+  ui.apply_to_settings(settings);
+  CHECK(settings.charge_limit_enabled);
+}
+
 TEST_CASE("UIManager: Play Melody belongs to Hardware Test", "[UIManager][hwtest][melody]") {
   for (const char *melody : {"Chime", "Tetris"}) {
     UIManager ui(DEFAULT_UI_CONFIG);

@@ -1571,6 +1571,18 @@ void Orchestrator::on_input(const InputEventData &input) {
     _sensors.request_calibration();
     _svc.ui_manager.show_snackbar("Calibrating CO2...");
     break;
+  case UIAction::StartDischargeToLimit:
+    if (_svc.power_service.start_discharge_to_limit()) {
+      _last_bms_poll_ms = static_cast<uint32_t>(RTOS::get_time_ms());
+      _svc.ui_manager.show_snackbar("Discharging to 60%");
+    } else {
+      _svc.ui_manager.show_snackbar("Cannot discharge");
+    }
+    break;
+  case UIAction::StopDischargeToLimit:
+    _svc.ui_manager.show_snackbar(
+        _svc.power_service.stop_discharge_to_limit() ? "Discharge off" : "Stopping discharge");
+    break;
   case UIAction::SaveTag:
     save_tag(result.tag_index, result.tag_label);
     break;
@@ -2413,6 +2425,7 @@ bool Orchestrator::clear_data() {
 }
 
 bool Orchestrator::factory_reset(bool preserve_corrections) {
+  (void)_svc.power_service.stop_discharge_to_limit();
   const bool wait = _svc.ui_manager.current_screen() == Screen::TrackingStatus;
   const bool should_preserve_corrections = preserve_corrections || _manufacturing_mode;
   AG_LOGI(TAG, "factory_reset: preserve_corrections=%d", should_preserve_corrections);
@@ -2470,6 +2483,7 @@ void Orchestrator::save_tag(uint8_t tag_index, const char *tag_label) {
 void Orchestrator::shutdown(ShipModeRequest reason) {
   AG_LOGI(TAG, "shutdown (reason=%d)", static_cast<int>(reason));
   _shutting_down = true;
+  (void)_svc.power_service.stop_discharge_to_limit();
   _sensors.clear_ble_refresh();
   _svc.accel_service.stop();
 
@@ -3501,6 +3515,7 @@ void Orchestrator::on_wifi_ota_available() {
 }
 
 void Orchestrator::enter_ota() {
+  (void)_svc.power_service.stop_discharge_to_limit();
   AG_LOGI(TAG, "enter_ota: quiescing services for OTA");
   log_heap(TAG, "ota.commit:enter");
   if (wifi_active()) {

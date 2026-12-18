@@ -233,6 +233,10 @@ public:
   // When enabled, the device can automatically enable IBAT discharge.
   esp_err_t enable_auto_ibat_discharge(bool enable);
 
+  /// Lease the BAT discharge sink with a 50 s charger watchdog. Enabling
+  /// atomically clears EN_CHG; disabling clears the sink and its watchdog.
+  esp_err_t set_battery_discharge_lease(bool enable);
+
   /**
    * @brief Enable battery charging
    * @param enable True to enable, false to disable

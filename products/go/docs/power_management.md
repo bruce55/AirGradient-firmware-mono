@@ -290,6 +290,22 @@ These checks also cover USB connected during sleep. Once the limit has
 paused charging at the cap, the normal measurement wake checks for a
 refill. Charge checks add some wake time when the setting is enabled.
 
+### One-time Discharge to 60%
+
+With the charge limit on and Go awake on USB, open the same menu and
+confirm **Discharge to 60%**. The BQ25629 applies an approximately 30 mA
+load on BAT while keeping charging off. The operation does not use HIZ
+or reconfigure VINDPM or PMID. Use **Cancel discharge** to stop manually.
+Reaching 60%, losing USB, invalid or unsuitable battery/charger telemetry,
+shutdown, or switching the limit off cancels the operation. It also stops
+after 60 hours and does not start automatically after reboot.
+
+While active, Go stays awake and renews the charger's 50-second hardware
+watchdog only after checking fresh measurements. If renewals stop, the
+charger clears the forced load and restores watchdog-reset register defaults.
+Go initialization clears the load before applying its normal charger setup.
+The 50–60% charge-limit setting remains independent of this action.
+
 ## Charging-Only Light Sleep
 
 `GoApp::run_charging_only()` keeps the application off while external power is

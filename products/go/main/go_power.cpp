@@ -140,6 +140,9 @@ void PowerService::set_charge_limit_enabled(bool enabled) {
     return;
   }
   _charge_limit_enabled = enabled;
+  if (!enabled) {
+    stop_discharge_to_limit();
+  }
   _charge_limit_soc_valid = false;
   _charge_limit_latched = enabled && s_charge_limit_latched;
   _thermal_charge_disabled |= enabled && s_charge_limit_thermal_block;
@@ -160,12 +163,89 @@ bool PowerService::charge_limit_paused() const {
 void PowerService::reconcile_charging() {
   const bool enable =
       !_manual_charge_disabled && !_thermal_charge_disabled && !charge_limit_inhibits_charging();
-  if (_bms != nullptr && _applied_charge_enabled != enable) {
+  if (_bms != nullptr && !discharge_to_limit_pending() && _applied_charge_enabled != enable) {
     if (_bms->set_charge_enable(enable)) {
       _applied_charge_enabled = enable;
     } else {
       _applied_charge_enabled.reset();
     }
+  }
+}
+
+bool PowerService::start_discharge_to_limit() {
+  if (!_charge_limit_enabled || _bms == nullptr || discharge_to_limit_pending()) {
+    return false;
+  }
+  _discharge_state = DischargeState::Starting;
+  _discharge_started_ms = RTOS::get_time_ms();
+  (void)poll_bms();
+  return _discharge_state == DischargeState::Active;
+}
+
+bool PowerService::stop_discharge_to_limit() {
+  if (!discharge_to_limit_pending()) {
+    return true;
+  }
+  _discharge_state = DischargeState::Stopping;
+  if (_bms == nullptr || !_bms->set_battery_discharge_lease(false)) {
+    return false;
+  }
+  AG_LOGI(TAG, "Battery discharge stopped");
+  _discharge_state = DischargeState::Idle;
+  _applied_charge_enabled = false; // The stop write also clears EN_CHG.
+  reconcile_charging();
+  return true;
+}
+
+bool PowerService::discharge_conditions_ok(const PowerSnapshot &s) const {
+  // Conservative operating envelope for this optional BAT-sink use.
+  constexpr float MIN_BATTERY_V = 3.5f;
+  constexpr float MAX_BATTERY_V = 4.25f;
+  constexpr float MIN_INPUT_V = 4.5f;
+  constexpr float MAX_INPUT_V = 5.5f;
+  constexpr int16_t MAX_DIE_TEMPERATURE_C = 65;
+  const auto &t = s.telemetry;
+  const auto &b = s.charger_status;
+  return _charge_limit_enabled && !_manual_charge_disabled && !_thermal_charge_disabled &&
+         s.ship_mode_request == ShipModeRequest::None &&
+         s.battery_percent_source == BatteryPercentSource::FuelGauge &&
+         s.fg_soc_percent > CHARGE_STOP_PERCENT &&
+         !(s.fg_flags & (FgFlags::ITPOR | FgFlags::CFGUP)) && t.battery_voltage >= MIN_BATTERY_V &&
+         t.battery_voltage <= MAX_BATTERY_V && t.charging_voltage >= MIN_INPUT_V &&
+         t.charging_voltage <= MAX_INPUT_V && t.die_temperature_c != BmsInvalid::TEMPERATURE_C &&
+         t.die_temperature_c <= MAX_DIE_TEMPERATURE_C &&
+         t.pmid_voltage_mv != BmsInvalid::VOLTAGE_MV && t.pmid_voltage_mv >= PMID_HEALTHY_MIN_MV &&
+         bms_power_source_has_external_input(b.power_source) && b.is_charging_state_valid() &&
+         !b.thermal_regulation && !b.vsys_regulation && !b.input_voltage_regulation &&
+         !b.safety_timer_expired && !b.watchdog_expired;
+}
+
+void PowerService::update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok) {
+  if (!discharge_to_limit_pending()) {
+    return;
+  }
+  constexpr uint64_t MAX_DISCHARGE_MS = 60ULL * 60 * 60 * 1000;
+  const bool starting = _discharge_state == DischargeState::Starting;
+  if (_discharge_state == DischargeState::Stopping || !fg_flags_ok ||
+      !discharge_conditions_ok(snapshot) ||
+      RTOS::get_time_ms() - _discharge_started_ms >= MAX_DISCHARGE_MS) {
+    if (starting) {
+      _discharge_state = DischargeState::Idle; // No sink write was attempted.
+    } else {
+      (void)stop_discharge_to_limit();
+    }
+    return;
+  }
+
+  if (!_bms->set_battery_discharge_lease(true)) {
+    // The write may have reached the chip even if the acknowledgement failed.
+    (void)stop_discharge_to_limit();
+    return;
+  }
+  _applied_charge_enabled = false;
+  _discharge_state = DischargeState::Active;
+  if (starting) {
+    AG_LOGI(TAG, "Battery discharge started at %u%%", snapshot.fg_soc_percent);
   }
 }
 
@@ -191,6 +271,7 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
   // Reads are independent; partial failures leave individual fields at
   // their invalid sentinels.
   bool fg_soc_ok = false;
+  bool fg_flags_ok = false;
   uint8_t fg_soc = BmsInvalid::SOC_PERCENT;
   if (_fg != nullptr && _fg->ready()) {
     fg_soc_ok = _fg->read_soc_percent(fg_soc) && fg_soc <= 100;
@@ -229,7 +310,8 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     }
 
     uint16_t fg_fl = 0;
-    if (_fg->read_flags(fg_fl)) {
+    fg_flags_ok = _fg->read_flags(fg_fl);
+    if (fg_flags_ok) {
       status.fg_flags = fg_fl;
     }
   }
@@ -333,6 +415,7 @@ PowerSnapshot PowerService::poll_bms(bool pm_invalid_hint) {
     s_charge_limit_latched = _charge_limit_latched;
     s_charge_limit_thermal_block = _thermal_charge_disabled;
   }
+  update_discharge_to_limit(status, fg_flags_ok);
   reconcile_charging();
 
   return status;
@@ -417,6 +500,9 @@ bool PowerService::set_charge_current_ma(uint16_t current_ma) {
 
 void PowerService::set_manual_charge_disabled(bool disabled) {
   _manual_charge_disabled = disabled;
+  if (disabled) {
+    (void)stop_discharge_to_limit();
+  }
   reconcile_charging();
 }
 
@@ -477,14 +563,23 @@ bool PowerService::poll_charging_status(BmsChargingState &state) {
 
 bool PowerService::poll_status(BmsStatus &status) {
   status = BmsStatus{};
-  if (_bms == nullptr || !_bms->read_status(status)) {
-    AG_LOGW(TAG, "poll_status: read_status() failed");
-    return false;
+  const bool ok = _bms != nullptr && _bms->read_status(status);
+  if (discharge_to_limit_pending() &&
+      (_discharge_state == DischargeState::Stopping || !ok ||
+       !bms_power_source_has_external_input(status.power_source) || status.thermal_regulation ||
+       status.input_voltage_regulation || status.watchdog_expired)) {
+    (void)stop_discharge_to_limit();
   }
-  return true;
+  if (!ok) {
+    AG_LOGW(TAG, "poll_status: read_status() failed");
+  }
+  return ok;
 }
 
 bool PowerService::request_system_power_reset() {
+  if (!stop_discharge_to_limit()) {
+    return false;
+  }
   return _bms != nullptr && _bms->request_system_power_reset();
 }
 
@@ -552,6 +647,7 @@ bool PowerService::set_watchdog_timeout_ms(uint32_t timeout_ms) {
 }
 
 void PowerService::reboot() {
+  (void)stop_discharge_to_limit();
   constexpr uint32_t BUTTON_RELEASE_POLL_MS = 50;
   while (_config.pin_wake_button_power >= 0 &&
          _gpio.get_level(_config.pin_wake_button_power) == 0) {
@@ -568,6 +664,7 @@ void PowerService::reboot() {
 }
 
 void PowerService::shutdown() {
+  (void)stop_discharge_to_limit();
 #ifndef TEST_HOST
   AG_LOGI(TAG, "shutdown: entering BMS ship mode (QoN)");
   if (_bms == nullptr || !_bms->enter_ship_mode()) {
@@ -676,7 +773,8 @@ PowerService::SleepDecision PowerService::decide_sleep(const GoSettings &setting
                                                        uint32_t awake_ms,
                                                        bool wifi_fallback) const {
   // Tracking and Wi-Fi policy control sleep; gas sampling and GPS do not.
-  if (!GoRuntimePolicy{settings, tracking, wifi_fallback}.sleep_allowed()) {
+  if (discharge_to_limit_pending() ||
+      !GoRuntimePolicy{settings, tracking, wifi_fallback}.sleep_allowed()) {
     return {SleepType::None, 0};
   }
 

@@ -837,6 +837,8 @@ PowerService::PowerService(BmsDevice *bms, const gpio::Hal &gpio, const Config &
 void PowerService::set_bms(BmsDevice *bms, bool /*charge_enabled*/) { _bms = bms; }
 
 void PowerService::set_charge_limit_enabled(bool enabled) { _charge_limit_enabled = enabled; }
+bool PowerService::start_discharge_to_limit() { return false; }
+bool PowerService::stop_discharge_to_limit() { return true; }
 
 void PowerService::set_fuel_gauge(FuelGaugeDevice * /*fg*/) {}
 

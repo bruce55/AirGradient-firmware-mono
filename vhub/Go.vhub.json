@@ -1081,6 +1081,42 @@
       ]
     },
     {
+      "id": "go.power.usb-active-discharge",
+      "title": "One-time discharge lowers battery SOC without interrupting PM on USB",
+      "objective": "Verify the BAT sink lowers charge while USB and the SPS30 stay functional.",
+      "category": "Power",
+      "sub_category": "USB",
+      "applicability": [
+        "V1",
+        "V2"
+      ],
+      "setup": [
+        "Battery is just above 60% at room temperature.",
+        "USB power is stable, the 50-60% limit is enabled and the logging tool is connected."
+      ],
+      "steps": [
+        {
+          "action": "Confirm Discharge to 60% in the Charge limit menu. Watch fuel gauge current, PMID voltage and PM2.5 readings for at least two full BMS polls.",
+          "expected_result": "The gauge indicates net discharge, PMID stays near its USB-powered baseline, and PM2.5 continues updating."
+        },
+        {
+          "action": "Let the device reach 60% without disconnecting USB.",
+          "expected_result": "The discharge stop is logged and the gauge returns toward the pre-discharge current. The device remains powered on USB and does not resume charging at 60%."
+        },
+        {
+          "action": "Repeat above 60%, then disconnect USB during active discharge.",
+          "expected_result": "Active discharge stops. Reconnecting USB does not restart it."
+        }
+      ],
+      "cleanup": [
+        "Select Cancel discharge if the operation is still active.",
+        "Restore the original charge limit setting."
+      ],
+      "references": [
+        "products/go/docs/power_management.md"
+      ]
+    },
+    {
       "id": "go.power.usb-remove",
       "title": "Disconnecting USB restores battery operation without interrupting measurements",
       "objective": "Verify Go continues measuring on battery power after USB is disconnected.",

@@ -52,7 +52,10 @@ static constexpr uint8_t TOUCH_LED_COUNT = 3;
 static const char *const BUZZER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t BUZZER_COUNT = 2;
 
-static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%"};
+static const char *const CHARGE_LIMIT_OPTIONS[] = {"Off", "50-60%", "Discharge to 60%",
+                                                   "Cancel discharge"};
+static constexpr uint8_t CHARGE_LIMIT_DISCHARGE = 2;
+static constexpr uint8_t CHARGE_LIMIT_CANCEL_DISCHARGE = 3;
 
 static const char *const LOCAL_SERVER_OPTIONS[] = {"Off", "On"};
 static constexpr uint8_t LOCAL_SERVER_COUNT = 2;
@@ -1051,8 +1054,10 @@ uint8_t UIManager::setting_option_count(SettingId setting_id) const {
   }
   case SettingId::GpsMode:
     return GPS_MODE_COUNT;
-  case SettingId::LogMeasurements:
   case SettingId::ChargeLimit:
+    return _setting_charge_limit ? sizeof(CHARGE_LIMIT_OPTIONS) / sizeof(*CHARGE_LIMIT_OPTIONS)
+                                 : CHARGE_LIMIT_DISCHARGE;
+  case SettingId::LogMeasurements:
   case SettingId::Wifi:
     return 2;
   case SettingId::AutoLock:
@@ -1390,6 +1395,16 @@ UIActionResult UIManager::dispatch_settings_choice(InputSource source, InputType
           result.action = UIAction::SetTrackingDuration;
           navigate_back();
         }
+      } else if (_editing_setting_id == SettingId::ChargeLimit &&
+                 option_index >= CHARGE_LIMIT_DISCHARGE) {
+        if (option_index == CHARGE_LIMIT_CANCEL_DISCHARGE) {
+          result.action = UIAction::StopDischargeToLimit;
+          go_home();
+        } else {
+          // Keep the standard Back destination on the owning Operations row.
+          navigate_back();
+          open_confirm(SettingId::ChargeLimit);
+        }
       } else if (_editing_setting_id == SettingId::PlayMelody) {
         // Play Melody is a transient action, not a persistent setting.
         // option_index 0 = Chime, 1 = Tetris -> MelodySelect 1, 2
@@ -1461,6 +1476,8 @@ UIActionResult UIManager::dispatch_confirm(InputSource source, InputType type) {
         result.action = UIAction::ClearData;
       } else if (_confirm_source_setting == SettingId::Co2Calibration) {
         result.action = UIAction::CalibrateCo2;
+      } else if (_confirm_source_setting == SettingId::ChargeLimit) {
+        result.action = UIAction::StartDischargeToLimit;
       } else if (_confirm_source_setting == SettingId::FgLearning) {
         // Orchestrator writes factory state and reboots into FG learning.
         result.action = UIAction::ArmFgLearning;
@@ -2113,6 +2130,8 @@ void UIManager::populate_confirm_rows(DisplayValues &v) const {
     question = "Clear Data?";
   } else if (_confirm_source_setting == SettingId::Co2Calibration) {
     question = "Calibrate CO2?";
+  } else if (_confirm_source_setting == SettingId::ChargeLimit) {
+    question = "Discharge to 60%?";
   } else if (_confirm_source_setting == SettingId::FgLearning) {
     question = "Start Battery Calibration?";
   }

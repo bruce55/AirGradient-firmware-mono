@@ -228,6 +228,12 @@ public:
   /// True while the cap is holding charging off or waiting for a valid SOC.
   bool charge_limit_paused() const;
 
+  /// Start once, using fresh telemetry. An unsuccessful stop is retried
+  /// without extending the independent charger watchdog lease.
+  bool start_discharge_to_limit();
+  bool stop_discharge_to_limit();
+  bool discharge_to_limit_pending() const { return _discharge_state != DischargeState::Idle; }
+
   /// An intermediate timer wake needs only a charge poll; the next sensor
   /// cycle is still due at this retained-clock deadline (0 if not pending).
   static uint64_t charge_check_deadline_ms();
@@ -480,6 +486,12 @@ private:
   bool _charge_limit_enabled = false;
   bool _charge_limit_soc_valid = false;
   bool _charge_limit_latched = false;
+
+  enum class DischargeState { Idle, Starting, Active, Stopping };
+  DischargeState _discharge_state = DischargeState::Idle;
+  uint64_t _discharge_started_ms = 0;
+  bool discharge_conditions_ok(const PowerSnapshot &snapshot) const;
+  void update_discharge_to_limit(const PowerSnapshot &snapshot, bool fg_flags_ok);
 
   // Hardware state is unknown after an unsuccessful command. All charge
   // inhibits converge here, so lifting one cannot override another.

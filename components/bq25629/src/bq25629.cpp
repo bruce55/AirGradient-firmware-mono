@@ -103,6 +103,7 @@ constexpr uint8_t VRECHG = (1 << 0); // 0: recharge 100 mV below VREG
 
 // CHARGER_CONTROL_0 (0x16)
 constexpr uint8_t EN_AUTO_IBATDIS = (1 << 7);
+constexpr uint8_t FORCE_IBATDIS = (1 << 6);
 constexpr uint8_t EN_CHG = (1 << 5);
 constexpr uint8_t EN_HIZ = (1 << 4);
 constexpr uint8_t FORCE_PMID_DIS = (1 << 3);
@@ -365,8 +366,18 @@ esp_err_t BQ25629::deinit() {
 }
 
 esp_err_t BQ25629::enable_charging(bool enable) {
-  return modify_register(BQ25629_REG::CHARGER_CONTROL_0, BIT_MASK::EN_CHG,
+  // Initialization and ordinary charging always leave the forced sink off.
+  return modify_register(BQ25629_REG::CHARGER_CONTROL_0, BIT_MASK::EN_CHG | BIT_MASK::FORCE_IBATDIS,
                          enable ? BIT_MASK::EN_CHG : 0);
+}
+
+esp_err_t BQ25629::set_battery_discharge_lease(bool enable) {
+  // A single write couples the sink to its hardware timeout, including if
+  // the I2C acknowledgement is lost. Leave HIZ, PMID and auto-OVP intact.
+  constexpr uint8_t mask =
+      BIT_MASK::FORCE_IBATDIS | BIT_MASK::EN_CHG | BIT_MASK::WATCHDOG_MASK | BIT_MASK::WD_RST;
+  constexpr uint8_t active = BIT_MASK::FORCE_IBATDIS | BIT_MASK::WATCHDOG_50S | BIT_MASK::WD_RST;
+  return modify_register(BQ25629_REG::CHARGER_CONTROL_0, mask, enable ? active : 0);
 }
 
 esp_err_t BQ25629::enable_otg(bool enable) {

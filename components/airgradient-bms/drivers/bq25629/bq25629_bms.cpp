@@ -352,6 +352,14 @@ bool BQ25629Bms::set_charge_enable(bool enabled) {
   return true;
 }
 
+bool BQ25629Bms::set_battery_discharge_lease(bool enabled) {
+  const esp_err_t err = _charger.set_battery_discharge_lease(enabled);
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "Battery discharge lease write failed: %s", esp_err_to_name(err));
+  }
+  return err == ESP_OK;
+}
+
 bool BQ25629Bms::set_charge_current_ma(uint16_t current_ma) {
   esp_err_t err = _charger.set_charge_current(current_ma);
   if (err != ESP_OK) {
